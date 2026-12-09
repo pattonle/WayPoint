@@ -28,6 +28,7 @@ class API:
         self.crossplay_server_data = {}
         self.console_server_data = {}
         self.last_fetch = None
+        self.last_fetch_success = None
         self.cache_duration = timedelta(seconds=30)
         self._session: aiohttp.ClientSession | None = None
 
@@ -88,6 +89,8 @@ class API:
             self.predator_data = responses["predator"]
             self.predcap_data = self.predator_data.get('RP', {})
 
+        if any(responses.values()):
+            self.last_fetch_success = now
         self.last_fetch = now
         print(f"✅ API data updated at {now.strftime('%I:%M:%S %p')}")
 

@@ -4,3 +4,4 @@ aiosqlite
 aiohttp
 gpiozero
 tzdata
+Pillow>=10.1

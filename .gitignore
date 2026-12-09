@@ -5,3 +5,4 @@ server.db
 .coverage
 __pycache__/
 .venv/
+backups/

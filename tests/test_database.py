@@ -66,7 +66,7 @@ class TestDatabase(unittest.IsolatedAsyncioTestCase):
         await legacy.init()
         await legacy.save_user(1, 2, "uid", "PC")
         await legacy.update_user_stats_message(1, 3, 4)
-        expected = (1, 2, "uid", "PC", None, "2025-01-01", 3, 4, None, None, None, 0)
+        expected = (1, 2, "uid", "PC", None, "2025-01-01", 3, 4, None, None, None, 0, 0)
         self.assertEqual(await legacy.get_user(1), expected)
         self.assertEqual(await legacy.get_all_users(), [expected])
         self.assertEqual(await legacy.get_server_users(2), [expected])

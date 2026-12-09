@@ -1,13 +1,26 @@
 """
 Database operations using aiosqlite for the WayPoint Discord bot.
 """
+import os
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+
 import aiosqlite
 from config import DB_PATH
 
 # Command and task consumers expect this order even after ALTER TABLE migrations.
 USER_COLUMNS = ("discord_id, discord_server_id, apex_uid, platform, current_RP, "
                 "time_registered, stats_message_id, stats_channel_id, steam_id, "
-                "session_start_RP, session_start_time, is_in_game")
+                "session_start_RP, session_start_time, is_in_game, steam_paused")
+
+PREFERENCE_DEFAULTS = {
+    "public_sessions": True,
+    "session_dms": True,
+    "leaderboard_opt_in": True,
+    "share_history": True,
+    "map_reminders": True,
+}
 
 
 class Database:
@@ -42,7 +55,8 @@ class Database:
                     steam_id TEXT,
                     session_start_RP INTEGER,
                     session_start_time TIMESTAMP,
-                    is_in_game INTEGER DEFAULT 0
+                    is_in_game INTEGER DEFAULT 0,
+                    steam_paused INTEGER DEFAULT 0
                 )
             ''')
 
@@ -60,6 +74,38 @@ class Database:
                 )
             ''')
 
+            await db.execute('''
+                CREATE TABLE IF NOT EXISTS player_preferences (
+                    discord_id INTEGER PRIMARY KEY,
+                    public_sessions INTEGER NOT NULL DEFAULT 1,
+                    session_dms INTEGER NOT NULL DEFAULT 1,
+                    leaderboard_opt_in INTEGER NOT NULL DEFAULT 1,
+                    share_history INTEGER NOT NULL DEFAULT 1,
+                    map_reminders INTEGER NOT NULL DEFAULT 1
+                )
+            ''')
+            await db.execute('''
+                CREATE TABLE IF NOT EXISTS seasons (
+                    discord_server_id INTEGER PRIMARY KEY,
+                    start_date TEXT NOT NULL,
+                    label TEXT NOT NULL
+                )
+            ''')
+            await db.execute('''
+                CREATE TABLE IF NOT EXISTS map_reminders (
+                    discord_id INTEGER PRIMARY KEY,
+                    discord_server_id INTEGER NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    map_name TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1
+                )
+            ''')
+            await db.execute('''
+                CREATE TABLE IF NOT EXISTS map_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    ranked_map TEXT
+                )
+            ''')
             await db.commit()
 
             # Migrations for existing databases
@@ -83,6 +129,8 @@ class Database:
                 user_migrations.append("ALTER TABLE users ADD COLUMN session_start_time TIMESTAMP")
             if 'is_in_game' not in user_cols:
                 user_migrations.append("ALTER TABLE users ADD COLUMN is_in_game INTEGER DEFAULT 0")
+            if 'steam_paused' not in user_cols:
+                user_migrations.append("ALTER TABLE users ADD COLUMN steam_paused INTEGER DEFAULT 0")
 
             async with db.execute("PRAGMA table_info(servers)") as cursor:
                 server_cols = [row[1] for row in await cursor.fetchall()]
@@ -98,11 +146,218 @@ class Database:
             await db.commit()
             print("✅ Database initialized and ready!")
 
+    async def set_steam_paused(self, discord_id, paused):
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("UPDATE users SET steam_paused = ? WHERE discord_id = ?", (int(paused), discord_id))
+            await db.commit()
+
     async def get_user(self, discord_id):
         """Get a user row by their Discord ID, or None if not found."""
         async with aiosqlite.connect(self.db_path) as db:
             async with db.execute(f"SELECT {USER_COLUMNS} FROM users WHERE discord_id = ?", (discord_id,)) as cursor:
                 return await cursor.fetchone()
+
+    async def get_preferences(self, discord_id):
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "SELECT public_sessions, session_dms, leaderboard_opt_in, share_history, map_reminders "
+                "FROM player_preferences WHERE discord_id = ?", (discord_id,)
+            ) as cursor:
+                row = await cursor.fetchone()
+        if row is None:
+            return PREFERENCE_DEFAULTS.copy()
+        return dict(zip(PREFERENCE_DEFAULTS, map(bool, row)))
+
+    async def update_preferences(self, discord_id, **preferences):
+        invalid = preferences.keys() - PREFERENCE_DEFAULTS.keys()
+        if invalid:
+            raise ValueError(f"Unknown preference: {sorted(invalid)[0]}")
+        if not preferences:
+            return await self.get_preferences(discord_id)
+        values = {key: int(value) for key, value in preferences.items()}
+        columns = ", ".join(values)
+        placeholders = ", ".join("?" for _ in values)
+        assignments = ", ".join(f"{key} = excluded.{key}" for key in values)
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                f"INSERT INTO player_preferences (discord_id, {columns}) "
+                f"VALUES (?, {placeholders}) ON CONFLICT(discord_id) DO UPDATE SET {assignments}",
+                (discord_id, *values.values()),
+            )
+            await db.commit()
+        if preferences.get("map_reminders") is False:
+            await self.delete_map_reminder(discord_id)
+        return await self.get_preferences(discord_id)
+
+    async def save_season(self, discord_server_id, start_date, label):
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "INSERT INTO seasons (discord_server_id, start_date, label) VALUES (?, ?, ?) "
+                "ON CONFLICT(discord_server_id) DO UPDATE SET start_date=excluded.start_date, label=excluded.label",
+                (discord_server_id, start_date, label),
+            )
+            await db.commit()
+
+    async def get_season(self, discord_server_id):
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "SELECT start_date, label FROM seasons WHERE discord_server_id = ?",
+                (discord_server_id,),
+            ) as cursor:
+                return await cursor.fetchone()
+
+    async def get_user_sessions_since(self, discord_id, start_time, end_time=None):
+        query = """
+            SELECT start_rp, end_rp, rp_change, started_at, ended_at, source
+            FROM sessions WHERE discord_id = ? AND julianday(ended_at) >= julianday(?)
+        """
+        params = [discord_id, start_time]
+        if end_time is not None:
+            query += " AND julianday(ended_at) < julianday(?)"
+            params.append(end_time)
+        query += " ORDER BY ended_at ASC, id ASC"
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(query, params) as cursor:
+                return await cursor.fetchall()
+
+    async def get_active_sessions(self, discord_id):
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "SELECT time_registered, current_RP, session_start_time, session_start_RP, is_in_game, steam_paused "
+                "FROM users WHERE discord_id = ?", (discord_id,)
+            ) as cursor:
+                return await cursor.fetchone()
+
+    async def cancel_active_sessions(self, discord_id):
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "SELECT time_registered, is_in_game FROM users WHERE discord_id = ?", (discord_id,)
+            ) as cursor:
+                row = await cursor.fetchone()
+            if row is None:
+                return False, False
+            manual_active, steam_active = bool(row[0]), bool(row[1])
+            await db.execute(
+                """UPDATE users SET time_registered = NULL, session_start_RP = NULL,
+                          session_start_time = NULL, is_in_game = 0,
+                          steam_paused = CASE WHEN is_in_game = 1 THEN 1 ELSE steam_paused END
+                   WHERE discord_id = ?""", (discord_id,)
+            )
+            await db.commit()
+        return manual_active, steam_active
+
+    async def save_map_reminder(self, discord_id, discord_server_id, channel_id, map_name):
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "INSERT INTO map_reminders (discord_id, discord_server_id, channel_id, map_name, enabled) "
+                "VALUES (?, ?, ?, ?, 1) ON CONFLICT(discord_id) DO UPDATE SET "
+                "discord_server_id=excluded.discord_server_id, channel_id=excluded.channel_id, "
+                "map_name=excluded.map_name, enabled=1",
+                (discord_id, discord_server_id, channel_id, map_name),
+            )
+            await db.commit()
+
+    async def get_map_reminder(self, discord_id):
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "SELECT discord_server_id, channel_id, map_name FROM map_reminders "
+                "WHERE discord_id = ? AND enabled = 1", (discord_id,)
+            ) as cursor:
+                return await cursor.fetchone()
+
+    async def get_map_reminders(self):
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "SELECT discord_id, discord_server_id, channel_id, map_name "
+                "FROM map_reminders WHERE enabled = 1"
+            ) as cursor:
+                return await cursor.fetchall()
+
+    async def delete_map_reminder(self, discord_id):
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute("DELETE FROM map_reminders WHERE discord_id = ?", (discord_id,))
+            await db.commit()
+            return cursor.rowcount > 0
+
+    async def get_ranked_map_state(self):
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("SELECT ranked_map FROM map_state WHERE id = 1") as cursor:
+                row = await cursor.fetchone()
+                return row[0] if row else None
+
+    async def set_ranked_map_state(self, ranked_map):
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "INSERT INTO map_state (id, ranked_map) VALUES (1, ?) "
+                "ON CONFLICT(id) DO UPDATE SET ranked_map=excluded.ranked_map",
+                (ranked_map,),
+            )
+            await db.commit()
+
+    async def integrity_check(self):
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("PRAGMA quick_check") as cursor:
+                row = await cursor.fetchone()
+                return row[0] if row else "No result"
+
+    def _backup_directory(self):
+        if self.db_path == ":memory:":
+            raise ValueError("In-memory databases cannot be backed up.")
+        return Path(self.db_path).resolve().parent / "backups"
+
+    async def create_backup(self):
+        directory = self._backup_directory()
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        name = f"waypoint-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.sqlite3"
+        target = directory / name
+        temporary = target.with_suffix(".tmp")
+        try:
+            os.chmod(directory, 0o700)
+            async with aiosqlite.connect(self.db_path) as source:
+                destination = sqlite3.connect(temporary)
+                try:
+                    await source.backup(destination)
+                finally:
+                    destination.close()
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, target)
+        except Exception:
+            temporary.unlink(missing_ok=True)
+            raise
+        return target
+
+    def verify_latest_backup(self):
+        directory = self._backup_directory()
+        backups = sorted(directory.glob("waypoint-*.sqlite3")) if directory.exists() else []
+        if not backups:
+            return None, "No local backup exists."
+        latest = backups[-1]
+        try:
+            source = sqlite3.connect(f"{latest.as_uri()}?mode=ro", uri=True)
+        except sqlite3.DatabaseError as error:
+            return latest, f"Unreadable SQLite database: {error}"
+        restored = sqlite3.connect(":memory:")
+        try:
+            try:
+                source.backup(restored)
+                result = restored.execute("PRAGMA quick_check").fetchone()
+                tables = {
+                    row[0] for row in restored.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    )
+                }
+            except sqlite3.DatabaseError as error:
+                return latest, f"Restore test failed: {error}"
+        finally:
+            source.close()
+            restored.close()
+        if result is None or result[0] != "ok":
+            return latest, f"Restore test failed: {result[0] if result else 'no integrity result'}"
+        required_tables = {"users", "servers", "sessions"}
+        missing_tables = required_tables - tables
+        if missing_tables:
+            return latest, f"Restore test failed: missing tables {', '.join(sorted(missing_tables))}"
+        return latest, result[0] if result else "No result"
 
     async def save_user(self, discord_id, discord_server_id, apex_uid, platform, current_RP=0):
         """Save or update a user's registration in the database."""
@@ -121,6 +376,8 @@ class Database:
         """Remove a user from the database. Returns True if a row was deleted."""
         async with aiosqlite.connect(self.db_path) as db:
             cursor = await db.execute("DELETE FROM users WHERE discord_id = ?", (discord_id,))
+            await db.execute("DELETE FROM player_preferences WHERE discord_id = ?", (discord_id,))
+            await db.execute("DELETE FROM map_reminders WHERE discord_id = ?", (discord_id,))
             await db.commit()
             return cursor.rowcount > 0
 
@@ -139,7 +396,7 @@ class Database:
         started_iso = start_time.isoformat() if hasattr(start_time, "isoformat") else start_time
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute(
-                "UPDATE users SET session_start_RP = ?, session_start_time = ?, is_in_game = 1 WHERE discord_id = ?",
+                "UPDATE users SET session_start_RP = ?, session_start_time = ?, is_in_game = 1, steam_paused = 0 WHERE discord_id = ?",
                 (start_RP, started_iso, discord_id)
             )
             await db.commit()

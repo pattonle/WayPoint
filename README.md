@@ -77,6 +77,7 @@ Built with Python 3.11+ and Discord.py, WayPoint uses an SQLite database to stor
 - **Discord API**: discord.py 2.x with app_commands (slash commands)
 - **Database**: SQLite with aiosqlite for async operations
 - **HTTP Client**: aiohttp with a reusable session and a request timeout
+- **Progress Charts**: Pillow-generated PNG attachments, rendered locally without a hosted dashboard
 - **Environment Management**: python-dotenv for configuration
 - **Logging**: Python's native logging module with file output
 
@@ -127,17 +128,15 @@ Displays or updates your personal stats embed.
 - **Updates**: Automatically refreshes every 1 minute
 - **Data Shown**: Rank, RP, RP to Predator, map rotation, LTM info, server status
 
-#### `/start_tracking`
-Begins an RP tracking session.
+#### `/track`
+Toggles manual RP tracking for an RP session.
 - **Requirements**: Must be registered first
 - **Action**: Records current RP and timestamp
 - **Use Case**: Start before a ranked session to track gains/losses
+- **Buttons**: The private "Tracking started" message has **Start / Stop**, **Discard**, and **Refresh** buttons, so you can end the session without retyping `/track`. These buttons keep working after the bot restarts.
 
-#### `/stop_tracking`
-Ends RP tracking and displays session results.
-- **Requirements**: Must have an active tracking session
-- **Output**: Total RP change, session duration, and final RP count
-- **Format**: Human-readable time duration with RP gained/lost
+#### `/session status` and `/session cancel`
+Check active manual or Steam tracking, or cancel it without recording a completed RP session.
 
 ### Admin Commands
 
@@ -148,6 +147,28 @@ Sets up automatic server status updates in a channel.
 - **Behavior**: Edits existing message or creates new one if not found
 
 `/register_server_id` was removed because server registration is handled automatically when the bot joins a server.
+
+#### `/season start_date label`
+Sets this Discord server's season or split start date for `/progress`. Use an ISO date (for example `2026-03-15`); if no season is configured, `/progress` shows the last 90 days.
+
+#### `/doctor`
+Runs private database-integrity, Apex-data-freshness, background-task, channel-permission, and local-backup checks. Requires the `Admin` role. Each check is marked ✅ or ⚠️, and the panel has **Re-run checks**, **Back up now**, and **Verify latest backup** buttons that update the results in place.
+
+#### `/backup_database` and `/backup_check`
+Creates a consistent SQLite copy in a local `backups/` directory, then tests the newest copy by restoring it in memory and checking its integrity and required tables. Backups are never sent to Discord. Protect or copy this host directory using your own backup strategy.
+
+To restore after a failure, stop WayPoint first, keep a copy of the damaged database, copy the chosen `backups/waypoint-*.sqlite3` file over `server.db`, then restart the bot and run `/doctor`. Restore to the configured database path if your installation uses a different path. Do not overwrite a database while WayPoint is running.
+
+### RP Quality of Life
+
+- **`/progress [player]`**: privately graphs observed session-boundary RP for the configured season. Admins set the date with `/season`. Without a configured season it uses the last 90 days; a single observation is shown as a summary instead of a misleading line. Gaps are not interpolated, and overlapping session gains are not added together. Buttons switch the chart between the season (or last 90 days), 30 days, and 7 days.
+- **`/recap`**: privately summarizes your observed RP change and recorded sessions from the last seven days. **Graph this week** turns the recap into a 7-day chart.
+- **`/session status`** and **`/session cancel`**: check manual/Steam tracking or cancel active timers without recording a completed session. Cancelling an active Steam session pauses tracking until Apex closes. The status panel has **Start / Stop**, **Discard** (asks for confirmation), and **Refresh** buttons.
+- **`/preferences`**: privately shows one toggle button per setting; tap a button to turn it on or off. The command options still work for setting values directly. It lets you view or update public session-feed posts, completed-session DMs, leaderboard visibility, history sharing, and map reminders. Existing behavior is preserved by default. Opting out of leaderboard visibility also excludes you from the public leaderboard.
+- **`/mapreminder set map_name`**, **`/mapreminder status`**, **`/mapreminder cancel`**: save one reminder for a currently listed ranked map in the channel where it was set. It is delivered once, with a mention limited to the requesting player, when that map becomes active. Reminders are stored locally and retried if the channel is temporarily inaccessible. In a server, `/maps` also shows a **🔔 Remind me** button for the next ranked map, and reminder panels include a **Cancel reminder** button.
+- **Shortcut buttons**: `/profile` opens Progress, Session, and Preferences panels; `/history` links to the matching progress chart; finished `/track` sessions link to Progress and Session.
+- **`/unregister`** asks for confirmation before deleting your registration.
+- Button panels are private to the member who opened them and disable themselves after about 10 minutes (the `/maps` reminder button lasts about 14 minutes).
 
 ---
 
@@ -170,9 +191,12 @@ current_RP INTEGER                       -- RP at session start
 time_registered TIMESTAMP                -- Session start timestamp
 stats_message_id INTEGER                 -- Message ID of stats embed
 stats_channel_id INTEGER                 -- Channel ID of stats embed
+steam_paused INTEGER                     -- Do not restart Steam tracking until Apex closes
 ```
 
 **Migration Support**: Database automatically adds missing columns on startup for backward compatibility.
+
+Additional local tables store player preferences, per-server season start dates, and pending map reminders. RP session data remains on the host. Backups are written locally with restrictive file permissions and are ignored by Git.
 
 ---
 
@@ -296,6 +320,8 @@ async def update_server_stats_periodically():
 
 Both tasks start automatically when the bot comes online.
 
+The map reminder monitor also checks the cached ranked rotation once per minute. A pending reminder is removed only after its notification is delivered (or the player disables reminders). Weekly recaps are on demand and do not send scheduled DMs.
+
 Gateway reconnects do not re-register slash commands or start duplicate loops. On shutdown the bot waits for its jobs to stop before closing the HTTP session. A Steam lookup failure or an unavailable final RP reading leaves an active automatic session open for the next poll.
 
 ---
@@ -327,7 +353,6 @@ Gateway reconnects do not re-register slash commands or start duplicate loops. O
 ### Priority 2 (Quality of Life)
 - 📋 `/unregister` command to remove user from database
 - 📊 `/view_profile` command to see registered information
-- ⏱️ `/current_session` command to view active RP tracking session
 - 🏅 `/leaderboard` command to display top 3 players by RP in server
 - ✏️ `/update_profile` command to change Apex UID or platform
 - 📢 Notification system for RP milestones and rank changes

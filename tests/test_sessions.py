@@ -125,6 +125,49 @@ class TestSessionTracking(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await self.db.get_user(1001))[11], 1)
                     self.assertEqual(await self.db.get_user_sessions(1001), [])
 
+    async def test_steam_notifications_respect_saved_preferences(self):
+        feed_channel = MagicMock()
+        feed_channel.send = AsyncMock()
+        user_obj = MagicMock(display_name="Alice")
+        user_obj.send = AsyncMock()
+        mock_bot = MagicMock()
+        mock_bot.get_channel.return_value = feed_channel
+        mock_bot.fetch_user = AsyncMock(return_value=user_obj)
+        tasks.bot, tasks.db, tasks.api = mock_bot, self.db, self.api
+        await self.db.set_session_start(1001, 9000, "2026-01-01T10:00:00")
+        await self.db.update_preferences(1001, public_sessions=False, session_dms=False)
+        with patch.object(self.api, "get_player_game", AsyncMock(return_value=None)), \
+             patch.object(self.api, "fetch_player_stats", AsyncMock(return_value={
+                 "global": {"name": "Alice", "rank": {"rankName": "Gold", "rankScore": 9100}}
+             })):
+            await tasks.apex_play_monitor.coro()
+        feed_channel.send.assert_not_awaited()
+        user_obj.send.assert_not_awaited()
+        self.assertEqual(len(await self.db.get_user_sessions(1001)), 1)
+
+    async def test_manual_tracking_respects_public_feed_preference(self):
+        feed_channel = MagicMock()
+        feed_channel.send = AsyncMock()
+        mock_bot = MagicMock()
+        mock_bot.get_channel.return_value = feed_channel
+        user_commands.bot, user_commands.db, user_commands.api = mock_bot, self.db, self.api
+        await self.db.save_server_config(111, sessions_channel_id=333)
+        await self.db.update_preferences(1001, public_sessions=False)
+        interaction = MagicMock()
+        interaction.user = SimpleNamespace(id=1001, display_name="Alice")
+        interaction.guild = SimpleNamespace(id=111)
+        interaction.response.defer = AsyncMock()
+        interaction.followup.send = AsyncMock()
+        with patch.object(self.api, "fetch_player_stats", AsyncMock(return_value={
+            "global": {"rank": {"rankName": "Gold", "rankScore": 9000}}
+        })):
+            await user_commands.track.callback(interaction)
+        with patch.object(self.api, "fetch_player_stats", AsyncMock(return_value={
+            "global": {"rank": {"rankName": "Gold", "rankScore": 9100}}
+        })):
+            await user_commands.track.callback(interaction)
+        feed_channel.send.assert_not_awaited()
+
     async def test_steam_session_end_preserves_active_manual_rp_baseline(self):
         await self.db.update_user_tracking(1001, 8500, "2026-01-01T10:00:00")
         await self.db.set_session_start(1001, 9000, "2026-01-01T11:00:00")

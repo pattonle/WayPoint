@@ -12,7 +12,8 @@ import tasks
 class TestLifecycle(unittest.IsolatedAsyncioTestCase):
     async def test_close_cancels_started_jobs_before_closing_http_session(self):
         loops = (tasks.update_stats_periodically, tasks.update_server_stats_periodically,
-                 tasks.apex_play_monitor, tasks.thermal_throttle_alert, tasks.thermal_throttle_check)
+                 tasks.apex_play_monitor, tasks.map_reminder_monitor,
+                 tasks.thermal_throttle_alert, tasks.thermal_throttle_check)
         bot = main.WayPointBot(command_prefix="!", intents=main.intents)
         ready = asyncio.Event()
         api = AsyncMock()

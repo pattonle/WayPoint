@@ -4,8 +4,13 @@ User-facing commands for the WayPoint Discord bot.
 import asyncio
 import discord
 from discord import app_commands
-from datetime import datetime
+from datetime import date, datetime, timedelta
+from functools import partial
+from io import BytesIO
 from config import TIMEZONE_ET
+from analytics import observed_rp_points, summarize_observed_points
+from charts import create_rp_chart
+from commands.ui import OwnedView
 from embeds import (
     create_history_embed,
     create_leaderboard_embed,
@@ -32,6 +37,9 @@ bot = None
 db = None
 api = None
 
+session_group = app_commands.Group(name="session", description="Check or cancel RP tracking sessions")
+map_reminder_group = app_commands.Group(name="mapreminder", description="Manage one-time ranked map reminders")
+
 
 async def setup(bot_instance, db_instance, api_instance):
     """Register all user commands with the bot."""
@@ -51,6 +59,13 @@ async def setup(bot_instance, db_instance, api_instance):
     bot.tree.add_command(track)
     bot.tree.add_command(setsteam)
     bot.tree.add_command(getsteam)
+    bot.tree.add_command(preferences)
+    bot.tree.add_command(progress)
+    bot.tree.add_command(recap)
+    bot.tree.add_command(session_group)
+    bot.tree.add_command(map_reminder_group)
+    # Session buttons must keep working on messages sent before a restart.
+    bot.add_view(SessionControlsView())
 
     print("✅ User commands registered")
 
@@ -74,22 +89,71 @@ async def register_user(interaction: discord.Interaction, gamertag: str, platfor
             raise ValueError("UID not returned by Apex API.")
 
         await db.save_user(discord_id, discord_server_id, apex_uid, plat, current_rp)
-        await interaction.followup.send(
-            f"✅ Registered **{global_data.get('name', gamertag)}** (UID `{apex_uid}`, platform `{plat}`, `{current_rp:,} RP`)!",
-            ephemeral=True
-        )
     except Exception as e:
         await interaction.followup.send(f"❌ Failed to register: {e}", ephemeral=True)
+        return
+
+    embed = discord.Embed(
+        title=f"✅ Registered {global_data.get('name', gamertag)}",
+        description=(
+            "**Next steps**\n"
+            "• Tap **Session** to start tracking now, or use `/track`.\n"
+            "• Link Steam with `/setsteam` so PC sessions are tracked automatically.\n"
+            "• Tap **Preferences** to choose what is shared."
+        ),
+        colour=discord.Colour.green(),
+    )
+    embed.add_field(name="Apex UID", value=f"`{apex_uid}`", inline=True)
+    embed.add_field(name="Platform", value=f"`{plat}`", inline=True)
+    embed.add_field(name="Current RP", value=f"`{current_rp:,}`", inline=True)
+    view = QuickActionsView(discord_id, actions=("session", "preferences"))
+    await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+    view.interaction = interaction
+
+
+class ConfirmUnregisterView(OwnedView):
+    """Ask for confirmation before deleting a player's registration."""
+
+    def __init__(self, owner_id):
+        super().__init__(owner_id, timeout=120)
+
+    @discord.ui.button(label="Remove my registration", emoji="🗑️", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        deleted = await db.delete_user(interaction.user.id)
+        embed = discord.Embed(
+            title="✅ Registration removed" if deleted else "Already removed",
+            description="Your Apex link, Steam link, preferences, and map reminder were deleted." if deleted
+            else "You are no longer registered.",
+            colour=discord.Colour.green() if deleted else discord.Colour.greyple(),
+        )
+        await interaction.response.edit_message(embed=embed, view=None)
+
+    @discord.ui.button(label="Keep it", style=discord.ButtonStyle.secondary)
+    async def keep(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        embed = discord.Embed(title="Nothing changed", description="You are still registered.",
+                              colour=discord.Colour.greyple())
+        await interaction.response.edit_message(embed=embed, view=None)
 
 
 @app_commands.command(name="unregister", description="Remove your registered Apex & Steam info from the bot")
 async def unregister_user(interaction: discord.Interaction):
-    """Remove the invoking user from the database."""
-    deleted = await db.delete_user(interaction.user.id)
-    if deleted:
-        await interaction.response.send_message("✅ Your registration has been removed.", ephemeral=True)
-    else:
+    """Ask the invoking user to confirm removal from the database."""
+    if await db.get_user(interaction.user.id) is None:
         await interaction.response.send_message("❌ You are not currently registered.", ephemeral=True)
+        return
+    embed = discord.Embed(
+        title="⚠️ Remove your registration?",
+        description=(
+            "This deletes your Apex link, Steam link, preferences, and any pending map reminder. "
+            "Previously recorded RP sessions stay in the bot's local database."
+        ),
+        colour=discord.Colour.orange(),
+    )
+    view = ConfirmUnregisterView(interaction.user.id)
+    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+    view.interaction = interaction
 
 
 @app_commands.command(name="profile", description="View your linked Apex & Steam registration info")
@@ -114,7 +178,9 @@ async def profile(interaction: discord.Interaction):
     embed.add_field(name="Steam ID", value=f"`{steam_id or 'Not linked'}`", inline=True)
     embed.add_field(name="Manual /track", value="🟢 Active" if time_registered else "⚪ Inactive", inline=True)
     embed.add_field(name="Steam Auto-Track", value="🟢 In Apex" if is_in_game else "⚪ Idle", inline=True)
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    view = QuickActionsView(interaction.user.id)
+    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+    view.interaction = interaction
 
 
 @app_commands.command(name="stats", description="Show auto-updating Apex stats (or check a friend's stats)")
@@ -194,6 +260,35 @@ async def lookup(interaction: discord.Interaction, gamertag: str, platform: app_
         await interaction.followup.send(f"❌ Could not find stats for `{gamertag}` ({platform.value}): {e}", ephemeral=True)
 
 
+class MapReminderButtonView(discord.ui.View):
+    """Public /maps button that sets a reminder for whoever taps it."""
+
+    def __init__(self, map_name):
+        # Interaction tokens expire after 15 minutes, so expire the buttons just before that.
+        super().__init__(timeout=14 * 60)
+        self.map_name = map_name
+        self.interaction = None
+        button = discord.ui.Button(
+            label=f"Remind me: {map_name}"[:80], emoji="🔔", style=discord.ButtonStyle.primary
+        )
+        button.callback = self.remind
+        self.add_item(button)
+
+    async def remind(self, interaction: discord.Interaction):
+        # thinking=True gives the reply its own private message instead of editing the public /maps post.
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await respond_with_map_reminder(interaction, self.map_name)
+
+    async def on_timeout(self):
+        for item in self.children:
+            item.disabled = True
+        if self.interaction is not None:
+            try:
+                await self.interaction.edit_original_response(view=self)
+            except discord.HTTPException:
+                pass
+
+
 @app_commands.command(name="maps", description="Show current and upcoming Apex Legends map rotations")
 async def maps(interaction: discord.Interaction):
     """Display current and next Ranked, Pubs, and LTM maps."""
@@ -202,7 +297,13 @@ async def maps(interaction: discord.Interaction):
     now_et = datetime.now(TIMEZONE_ET)
     formatted_time = now_et.strftime("%m/%d/%Y %I:%M %p").lstrip("0")
     embed = create_maps_embed(api, formatted_time)
-    await interaction.followup.send(embed=embed)
+    next_ranked = _ranked_rotation_maps().get("next")
+    if interaction.guild is None or not next_ranked:
+        await interaction.followup.send(embed=embed)
+        return
+    view = MapReminderButtonView(next_ranked)
+    await interaction.followup.send(embed=embed, view=view)
+    view.interaction = interaction
 
 
 @app_commands.command(name="leaderboard", description="Show the server's Apex Legends RP leaderboard")
@@ -211,6 +312,11 @@ async def leaderboard(interaction: discord.Interaction):
     """Fetch live RP for all registered users in this server and display a leaderboard."""
     await interaction.response.defer()
     users = await db.get_server_users(interaction.guild.id)
+    visible_users = []
+    for row in users:
+        if (await db.get_preferences(row[0]))["leaderboard_opt_in"]:
+            visible_users.append(row)
+    users = visible_users
 
     if not users:
         now_et = datetime.now(TIMEZONE_ET)
@@ -265,12 +371,21 @@ async def history(interaction: discord.Interaction, player: discord.Member = Non
         )
         return
 
+    if target.id != interaction.user.id and not (await db.get_preferences(target.id))["share_history"]:
+        await interaction.response.send_message("❌ This player has chosen not to share their session history.", ephemeral=True)
+        return
+
     sessions = await db.get_user_sessions(target.id, limit=8)
     totals = await db.get_user_session_totals(target.id)
     now_et = datetime.now(TIMEZONE_ET)
     formatted_time = now_et.strftime("%m/%d/%Y %I:%M %p").lstrip("0")
     embed = create_history_embed(target.display_name, sessions, totals, formatted_time)
-    await interaction.response.send_message(embed=embed)
+    if not sessions:
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+        return
+    view = QuickActionsView(interaction.user.id, actions=("progress",), target=target)
+    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+    view.interaction = interaction
 
 
 @app_commands.command(name="track", description="Toggle tracking your Apex RP (start/stop)")
@@ -278,6 +393,11 @@ async def history(interaction: discord.Interaction, player: discord.Member = Non
 async def track(interaction: discord.Interaction):
     """Toggle manual RP tracking for the calling user."""
     await interaction.response.defer(ephemeral=True)
+    await toggle_tracking(interaction)
+
+
+async def toggle_tracking(interaction: discord.Interaction):
+    """Start or stop manual tracking; the interaction must already be deferred."""
     discord_id = interaction.user.id
     user = await db.get_user(discord_id)
 
@@ -288,7 +408,8 @@ async def track(interaction: discord.Interaction):
         )
         return
 
-    discord_server_id = user[1] if len(user) > 1 else interaction.guild.id
+    guild_id = interaction.guild.id if interaction.guild else None
+    discord_server_id = user[1] if len(user) > 1 else guild_id
     apex_uid = user[2] if len(user) > 2 else None
     platform = user[3] if len(user) > 3 else None
     current_RP = user[4] if len(user) > 4 else None
@@ -339,8 +460,9 @@ async def track(interaction: discord.Interaction):
         )
 
         # Post to server sessions feed if configured and RP changed
-        if rp_change != 0 and interaction.guild:
-            server = await db.get_server(interaction.guild.id)
+        preferences = await db.get_preferences(discord_id)
+        if rp_change != 0 and discord_server_id and preferences["public_sessions"]:
+            server = await db.get_server(discord_server_id)
             sessions_channel_id = server[3] if server and len(server) > 3 else None
             if sessions_channel_id:
                 feed_channel = bot.get_channel(sessions_channel_id)
@@ -350,15 +472,28 @@ async def track(interaction: discord.Interaction):
                     except Exception as e:
                         print(f"❌ Failed to post manual session to channel {sessions_channel_id}: {e}")
 
+        view = QuickActionsView(discord_id, actions=("progress", "session"))
         await interaction.followup.send(
             content=f"✅ Tracking ended ({time_played}).",
             embed=summary_embed,
+            view=view,
             ephemeral=True,
         )
+        view.interaction = interaction
         return
 
-    await db.update_user_tracking(discord_id, apex_rp, datetime.now(TIMEZONE_ET))
-    await interaction.followup.send(f"✅ Tracking started — current RP: `{apex_rp:,}`", ephemeral=True)
+    started_at = datetime.now(TIMEZONE_ET)
+    await db.update_user_tracking(discord_id, apex_rp, started_at)
+    embed = discord.Embed(
+        title="▶️ Tracking started",
+        description=(
+            f"Starting RP: **{apex_rp:,}**\n"
+            "Tap **Start / Stop** when you finish to save the session, or **Discard** to drop it."
+        ),
+        colour=discord.Colour.green(),
+        timestamp=started_at,
+    )
+    await interaction.followup.send(embed=embed, view=SessionControlsView(), ephemeral=True)
 
 
 @app_commands.command(name="getsteam", description="Show your saved Steam profile (ephemeral)")
@@ -424,8 +559,516 @@ async def setsteam(interaction: discord.Interaction, steamid: str):
     try:
         success = await db.update_user_steam_id(discord_id, resolved_steamid)
         if success:
-            await interaction.followup.send(f"✅ Saved Steam ID `{resolved_steamid}` for `{persona}`.", ephemeral=True)
+            embed = discord.Embed(
+                title="✅ Steam linked",
+                description=(
+                    f"Saved **{persona}** (`{resolved_steamid}`).\n"
+                    "PC Apex sessions are now tracked automatically while your Steam game details are public."
+                ),
+                colour=discord.Colour.green(),
+            )
+            avatar = player.get('avatarfull') or player.get('avatar')
+            if avatar:
+                embed.set_thumbnail(url=avatar)
+            await interaction.followup.send(embed=embed, ephemeral=True)
         else:
             await interaction.followup.send("❌ Failed to save Steam ID (user not found in database).", ephemeral=True)
     except Exception as e:
         await interaction.followup.send(f"❌ Failed to save Steam ID: {e}", ephemeral=True)
+
+
+PREFERENCE_DETAILS = {
+    "public_sessions": ("Public session posts", "Post your finished sessions in the server's session feed."),
+    "session_dms": ("Session DMs", "DM you a summary when a Steam-tracked session ends."),
+    "leaderboard_opt_in": ("Leaderboard", "Show you on `/leaderboard`."),
+    "share_history": ("Share history", "Let other players view your `/history` and `/progress`."),
+    "map_reminders": ("Map reminders", "Allow ranked map reminders. Turning this off clears a pending reminder."),
+}
+
+
+def create_preferences_embed(display_name, settings):
+    embed = discord.Embed(
+        title=f"⚙️ Preferences — {display_name}",
+        description="Tap a button to turn a setting on or off. Changes save immediately.",
+        colour=discord.Colour.blurple(),
+    )
+    for key, (label, detail) in PREFERENCE_DETAILS.items():
+        embed.add_field(name=f"{label} — {'✅ On' if settings[key] else '❌ Off'}", value=detail, inline=False)
+    return embed
+
+
+class PreferenceToggle(discord.ui.Button):
+    def __init__(self, key, enabled, row):
+        super().__init__(
+            label=PREFERENCE_DETAILS[key][0],
+            emoji="✅" if enabled else "❌",
+            style=discord.ButtonStyle.success if enabled else discord.ButtonStyle.secondary,
+            row=row,
+        )
+        self.key = key
+
+    async def callback(self, interaction: discord.Interaction):
+        view = self.view
+        current = await db.get_preferences(interaction.user.id)
+        settings = await db.update_preferences(interaction.user.id, **{self.key: not current[self.key]})
+        view.render(settings)
+        await interaction.response.edit_message(
+            embed=create_preferences_embed(interaction.user.display_name, settings), view=view
+        )
+
+
+class PreferencesView(OwnedView):
+    def __init__(self, owner_id, settings):
+        super().__init__(owner_id)
+        self.render(settings)
+
+    def render(self, settings):
+        self.clear_items()
+        for index, key in enumerate(PREFERENCE_DETAILS):
+            self.add_item(PreferenceToggle(key, settings[key], row=index // 3))
+
+
+async def show_preferences(interaction: discord.Interaction, settings):
+    view = PreferencesView(interaction.user.id, settings)
+    await interaction.response.send_message(
+        embed=create_preferences_embed(interaction.user.display_name, settings), view=view, ephemeral=True
+    )
+    view.interaction = interaction
+
+
+async def send_preferences(interaction: discord.Interaction):
+    if await db.get_user(interaction.user.id) is None:
+        await interaction.response.send_message("❌ Register first to manage tracking preferences.", ephemeral=True)
+        return
+    await show_preferences(interaction, await db.get_preferences(interaction.user.id))
+
+
+@app_commands.command(name="preferences", description="Control how your RP activity and notifications are shared")
+async def preferences(
+    interaction: discord.Interaction,
+    public_sessions: bool = None,
+    session_dms: bool = None,
+    leaderboard: bool = None,
+    share_history: bool = None,
+    map_reminders: bool = None,
+):
+    """Show toggle buttons for the caller's preferences, applying any options passed directly."""
+    user = await db.get_user(interaction.user.id)
+    if user is None:
+        await interaction.response.send_message("❌ Register first to manage tracking preferences.", ephemeral=True)
+        return
+    requested = {
+        "public_sessions": public_sessions,
+        "session_dms": session_dms,
+        "leaderboard_opt_in": leaderboard,
+        "share_history": share_history,
+        "map_reminders": map_reminders,
+    }
+    changes = {key: value for key, value in requested.items() if value is not None}
+    settings = await db.update_preferences(interaction.user.id, **changes) if changes else await db.get_preferences(interaction.user.id)
+    await show_preferences(interaction, settings)
+
+
+PROGRESS_PERIOD_DAYS = {"30d": 30, "7d": 7}
+PROGRESS_PERIODS = ("season", "30d", "7d")
+
+
+async def progress_access_error(viewer_id, target):
+    if await db.get_user(target.id) is None:
+        return f"❌ {target.display_name} is not registered."
+    if target.id != viewer_id and not (await db.get_preferences(target.id))["share_history"]:
+        return "❌ This player has chosen not to share their progress."
+    return None
+
+
+async def build_progress(target, guild_id, period):
+    """Return (embed, chart file or None, season label or None) for a progress period."""
+    season = await db.get_season(guild_id) if guild_id is not None else None
+    now = datetime.now(TIMEZONE_ET)
+    notes = []
+    if period in PROGRESS_PERIOD_DAYS:
+        days = PROGRESS_PERIOD_DAYS[period]
+        since, title = now - timedelta(days=days), f"RP progress — last {days} days"
+    elif season:
+        start_date, label = season
+        since = datetime.combine(date.fromisoformat(start_date), datetime.min.time(), TIMEZONE_ET)
+        title = f"{label} RP progress"
+    else:
+        since, title = now - timedelta(days=90), "RP progress — last 90 days"
+        notes.append("No season is configured, so this shows the last 90 days. An admin can set one with `/season`.")
+
+    sessions = await db.get_user_sessions_since(target.id, since.isoformat())
+    points = observed_rp_points(sessions, since)
+    summary = summarize_observed_points(points)
+    embed = discord.Embed(title=f"📈 {target.display_name} — {title}", colour=discord.Colour.teal())
+    chart = None
+    if summary is None:
+        embed.colour = discord.Colour.greyple()
+        notes.insert(0, "No tracked RP sessions in this window yet. Use `/track` or link Steam with `/setsteam`.")
+    else:
+        embed.add_field(name="First observed", value=f"{summary['first_rp']:,} RP", inline=True)
+        embed.add_field(name="Latest observed", value=f"{summary['latest_rp']:,} RP", inline=True)
+        embed.add_field(name="Observed change", value=f"{summary['change']:+,} RP", inline=True)
+        embed.add_field(name="Observed peak", value=f"{summary['peak_rp']:,} RP", inline=True)
+        embed.add_field(name="Tracked since", value=summary["tracked_since"].strftime("%b %d, %Y"), inline=True)
+        embed.set_footer(text="Points are recorded session boundaries; gaps are not interpolated.")
+        if len(points) >= 2:
+            chart = discord.File(create_rp_chart(points, title), filename="rp-progress.png")
+            embed.set_image(url="attachment://rp-progress.png")
+    if notes:
+        embed.description = "\n".join(notes)
+    return embed, chart, season[1] if season else None
+
+
+class ProgressView(OwnedView):
+    """Period switcher for /progress charts."""
+
+    def __init__(self, owner_id, target, guild_id, period, season_label):
+        super().__init__(owner_id)
+        self.target = target
+        self.guild_id = guild_id
+        self.period = period
+        self.season_label = season_label
+        self.render()
+
+    def render(self):
+        self.clear_items()
+        labels = {"season": self.season_label or "Last 90 days", "30d": "30 days", "7d": "7 days"}
+        for period in PROGRESS_PERIODS:
+            selected = period == self.period
+            button = discord.ui.Button(
+                label=labels[period][:80],
+                style=discord.ButtonStyle.primary if selected else discord.ButtonStyle.secondary,
+                disabled=selected,
+            )
+            button.callback = partial(self.switch, period)
+            self.add_item(button)
+
+    async def switch(self, period, interaction: discord.Interaction):
+        error = await progress_access_error(interaction.user.id, self.target)
+        if error:
+            self.stop()
+            await interaction.response.edit_message(content=error, embed=None, attachments=[], view=None)
+            return
+        embed, chart, self.season_label = await build_progress(self.target, self.guild_id, period)
+        self.period = period
+        self.render()
+        await interaction.response.edit_message(embed=embed, attachments=[chart] if chart else [], view=self)
+
+
+async def send_progress(interaction: discord.Interaction, target, period="season"):
+    error = await progress_access_error(interaction.user.id, target)
+    if error:
+        await interaction.response.send_message(error, ephemeral=True)
+        return
+    guild_id = interaction.guild.id if interaction.guild else None
+    embed, chart, season_label = await build_progress(target, guild_id, period)
+    view = ProgressView(interaction.user.id, target, guild_id, period, season_label)
+    reply = {"embed": embed, "view": view, "ephemeral": True}
+    if chart:
+        reply["file"] = chart
+    await interaction.response.send_message(**reply)
+    view.interaction = interaction
+
+
+@app_commands.command(name="progress", description="Graph your observed RP progress this season")
+@app_commands.guild_only()
+async def progress(interaction: discord.Interaction, player: discord.Member = None):
+    await send_progress(interaction, player or interaction.user)
+
+
+async def build_recap_embed(member):
+    """Return (embed, has_sessions) for the member's last seven days."""
+    since = datetime.now(TIMEZONE_ET) - timedelta(days=7)
+    sessions = await db.get_user_sessions_since(member.id, since.isoformat())
+    summary = summarize_observed_points(observed_rp_points(sessions, since))
+    embed = discord.Embed(title=f"🗓️ Weekly RP recap — {member.display_name}", colour=discord.Colour.blue())
+    if summary is None:
+        embed.colour = discord.Colour.greyple()
+        embed.description = "No RP sessions were recorded in the last seven days."
+        return embed, False
+    embed.add_field(name="Observed change", value=f"{summary['change']:+,} RP", inline=True)
+    embed.add_field(name="First → latest", value=f"{summary['first_rp']:,} → {summary['latest_rp']:,} RP", inline=True)
+    embed.add_field(name="Observed peak", value=f"{summary['peak_rp']:,} RP", inline=True)
+    embed.add_field(name="Recorded sessions", value=str(len(sessions)), inline=True)
+    embed.set_footer(text="Based on completed tracked sessions only.")
+    return embed, True
+
+
+class RecapView(OwnedView):
+    @discord.ui.button(label="Graph this week", emoji="📈", style=discord.ButtonStyle.primary)
+    async def graph(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild_id = interaction.guild.id if interaction.guild else None
+        embed, chart, season_label = await build_progress(interaction.user, guild_id, "7d")
+        self.stop()
+        view = ProgressView(interaction.user.id, interaction.user, guild_id, "7d", season_label)
+        view.interaction = interaction
+        await interaction.response.edit_message(embed=embed, attachments=[chart] if chart else [], view=view)
+
+
+@app_commands.command(name="recap", description="Summarize your observed RP activity over the last seven days")
+async def recap(interaction: discord.Interaction):
+    user = await db.get_user(interaction.user.id)
+    if user is None:
+        await interaction.response.send_message("❌ Register first to view an RP recap.", ephemeral=True)
+        return
+    embed, has_sessions = await build_recap_embed(interaction.user)
+    if not has_sessions:
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+        return
+    view = RecapView(interaction.user.id)
+    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+    view.interaction = interaction
+
+
+def _started(value):
+    try:
+        parsed = parse_timestamp(value, TIMEZONE_ET)
+    except ValueError:
+        parsed = None
+    return discord.utils.format_dt(parsed, "R") if parsed else "at an unknown time"
+
+
+def _rp(value):
+    return f"{value:,} RP" if isinstance(value, int) else "unknown RP"
+
+
+async def build_session_embed(discord_id):
+    state = await db.get_active_sessions(discord_id)
+    if state is None:
+        return None
+    manual_start, manual_rp, steam_start, steam_rp, steam_active, steam_paused = state
+    manual = f"🟢 Started {_started(manual_start)} at **{_rp(manual_rp)}**" if manual_start else "⚪ Not running"
+    if steam_active:
+        steam = f"🟢 Started {_started(steam_start)} at **{_rp(steam_rp)}**"
+    elif steam_paused:
+        steam = "⏸️ Paused until Apex closes"
+    else:
+        steam = "⚪ Not running"
+    active = bool(manual_start or steam_active)
+    embed = discord.Embed(
+        title="🎮 Tracking status",
+        colour=discord.Colour.green() if active else discord.Colour.greyple(),
+    )
+    embed.add_field(name="Manual /track", value=manual, inline=False)
+    embed.add_field(name="Steam auto-track", value=steam, inline=False)
+    embed.set_footer(text="Start / Stop saves a manual session · Discard drops active tracking without saving")
+    return embed
+
+
+def create_cancel_embed(manual, steam):
+    if not manual and not steam:
+        return discord.Embed(
+            title="Nothing to cancel", description="No active tracking sessions to cancel.",
+            colour=discord.Colour.greyple(),
+        )
+    cancelled = " and ".join(label for active, label in ((manual, "manual tracking"), (steam, "Steam tracking")) if active)
+    description = f"Cancelled {cancelled}; no RP session was recorded."
+    if steam:
+        description += "\nSteam tracking resumes after you close Apex."
+    return discord.Embed(title="🗑️ Tracking discarded", description=description, colour=discord.Colour.orange())
+
+
+class ConfirmDiscardView(OwnedView):
+    def __init__(self, owner_id):
+        super().__init__(owner_id, timeout=120)
+
+    @discord.ui.button(label="Discard tracking", emoji="🗑️", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        manual, steam = await db.cancel_active_sessions(interaction.user.id)
+        await interaction.response.edit_message(embed=create_cancel_embed(manual, steam), view=None)
+
+    @discord.ui.button(label="Keep tracking", style=discord.ButtonStyle.secondary)
+    async def keep(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        embed = discord.Embed(title="Still tracking", description="Nothing was discarded.",
+                              colour=discord.Colour.greyple())
+        await interaction.response.edit_message(embed=embed, view=None)
+
+
+class SessionControlsView(discord.ui.View):
+    """Persistent session buttons; each press acts on the member who pressed it."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Start / Stop", emoji="⏯️", style=discord.ButtonStyle.primary,
+                       custom_id="waypoint:session:toggle")
+    async def toggle(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await toggle_tracking(interaction)
+
+    @discord.ui.button(label="Discard", emoji="🗑️", style=discord.ButtonStyle.danger,
+                       custom_id="waypoint:session:discard")
+    async def discard(self, interaction: discord.Interaction, button: discord.ui.Button):
+        state = await db.get_active_sessions(interaction.user.id)
+        if state is None:
+            await interaction.response.send_message("❌ Register first to use session tracking.", ephemeral=True)
+            return
+        if not (state[0] or state[4]):
+            await interaction.response.send_message(embed=create_cancel_embed(False, False), ephemeral=True)
+            return
+        embed = discord.Embed(
+            title="⚠️ Discard active tracking?",
+            description="The current session will be dropped and no RP change will be recorded.",
+            colour=discord.Colour.orange(),
+        )
+        view = ConfirmDiscardView(interaction.user.id)
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        view.interaction = interaction
+
+    @discord.ui.button(label="Refresh", emoji="🔄", style=discord.ButtonStyle.secondary,
+                       custom_id="waypoint:session:refresh")
+    async def refresh(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed = await build_session_embed(interaction.user.id)
+        if embed is None:
+            await interaction.response.send_message("❌ Register first to use session tracking.", ephemeral=True)
+            return
+        await interaction.response.edit_message(embed=embed, view=self)
+
+
+async def send_session_status(interaction: discord.Interaction):
+    embed = await build_session_embed(interaction.user.id)
+    if embed is None:
+        await interaction.response.send_message("❌ Register first to use session tracking.", ephemeral=True)
+        return
+    await interaction.response.send_message(embed=embed, view=SessionControlsView(), ephemeral=True)
+
+
+@session_group.command(name="status", description="See your manual and Steam tracking status")
+async def session_status(interaction: discord.Interaction):
+    await send_session_status(interaction)
+
+
+@session_group.command(name="cancel", description="Cancel your active RP tracking without recording a session")
+async def session_cancel(interaction: discord.Interaction):
+    manual, steam = await db.cancel_active_sessions(interaction.user.id)
+    await interaction.response.send_message(embed=create_cancel_embed(manual, steam), ephemeral=True)
+
+
+class QuickActionsView(OwnedView):
+    """Shortcut buttons that open other private panels."""
+
+    LABELS = {"progress": ("Progress", "📈"), "session": ("Session", "🎮"), "preferences": ("Preferences", "⚙️")}
+
+    def __init__(self, owner_id, actions=("progress", "session", "preferences"), target=None):
+        super().__init__(owner_id)
+        self.target = target
+        handlers = {"progress": self.open_progress, "session": self.open_session, "preferences": self.open_preferences}
+        for action in actions:
+            label, emoji = self.LABELS[action]
+            button = discord.ui.Button(label=label, emoji=emoji, style=discord.ButtonStyle.secondary)
+            button.callback = handlers[action]
+            self.add_item(button)
+
+    async def open_progress(self, interaction: discord.Interaction):
+        await send_progress(interaction, self.target or interaction.user)
+
+    async def open_session(self, interaction: discord.Interaction):
+        await send_session_status(interaction)
+
+    async def open_preferences(self, interaction: discord.Interaction):
+        await send_preferences(interaction)
+
+
+def _ranked_rotation_maps():
+    """Return the known ranked maps keyed by rotation ("current"/"next")."""
+    ranked = api.map_data.get("ranked", {}) if isinstance(api.map_data, dict) else {}
+    if not isinstance(ranked, dict):
+        return {}
+    rotation = {}
+    for key in ("current", "next"):
+        entry = ranked.get(key)
+        if isinstance(entry, dict) and entry.get("map"):
+            rotation[key] = entry["map"]
+    return rotation
+
+
+async def set_map_reminder(interaction: discord.Interaction, map_name):
+    """Validate and save a reminder; returns (embed, None) on success or (None, error text)."""
+    if interaction.guild is None:
+        return None, "❌ Map reminders can only be set inside a server."
+    if await db.get_user(interaction.user.id) is None:
+        return None, "❌ Register first to set a map reminder."
+    if not (await db.get_preferences(interaction.user.id))["map_reminders"]:
+        return None, "Map reminders are disabled in `/preferences`."
+    await api.fetch_all_data()
+    rotation = _ranked_rotation_maps()
+    choices = list(dict.fromkeys(rotation.values()))
+    matched = next((name for name in choices if name.casefold() == map_name.strip().casefold()), None)
+    if matched is None:
+        return None, f"❌ Choose one of the currently known ranked maps: {', '.join(choices) or 'rotation unavailable'}."
+    if await db.get_ranked_map_state() is None and rotation.get("current"):
+        await db.set_ranked_map_state(rotation["current"])
+    await db.save_map_reminder(interaction.user.id, interaction.guild.id, interaction.channel.id, matched)
+    embed = discord.Embed(
+        title="🔔 Map reminder set",
+        description=(
+            f"I'll post one reminder in <#{interaction.channel.id}> when **{matched}** next becomes the ranked map.\n"
+            "This replaces any earlier reminder."
+        ),
+        colour=discord.Colour.blue(),
+    )
+    return embed, None
+
+
+class MapReminderView(OwnedView):
+    @discord.ui.button(label="Cancel reminder", emoji="🔕", style=discord.ButtonStyle.danger)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        deleted = await db.delete_map_reminder(interaction.user.id)
+        await interaction.response.edit_message(embed=create_map_cancel_embed(deleted), view=None)
+
+
+def create_map_cancel_embed(deleted):
+    if deleted:
+        return discord.Embed(title="🔕 Map reminder cancelled", description="You won't get a ranked map reminder.",
+                             colour=discord.Colour.greyple())
+    return discord.Embed(title="No active reminder", description="You have no active map reminder.",
+                         colour=discord.Colour.greyple())
+
+
+async def respond_with_map_reminder(interaction: discord.Interaction, map_name):
+    """Save a reminder and reply privately; the interaction must already be deferred."""
+    embed, error = await set_map_reminder(interaction, map_name)
+    if error:
+        await interaction.followup.send(error, ephemeral=True)
+        return
+    view = MapReminderView(interaction.user.id)
+    await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+    view.interaction = interaction
+
+
+@map_reminder_group.command(name="set", description="Remind you when a ranked map next becomes active")
+@app_commands.guild_only()
+async def map_reminder_set(interaction: discord.Interaction, map_name: str):
+    await interaction.response.defer(ephemeral=True)
+    await respond_with_map_reminder(interaction, map_name)
+
+
+@map_reminder_group.command(name="status", description="Show your active ranked map reminder")
+async def map_reminder_status(interaction: discord.Interaction):
+    reminder = await db.get_map_reminder(interaction.user.id)
+    if reminder is None:
+        embed = discord.Embed(
+            title="No active reminder",
+            description="You have no active map reminder. Tap 🔔 under `/maps` or use `/mapreminder set`.",
+            colour=discord.Colour.greyple(),
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+        return
+    embed = discord.Embed(
+        title="🔔 Active map reminder",
+        description=f"Reminder set for **{reminder[2]}** in <#{reminder[1]}>.",
+        colour=discord.Colour.blue(),
+    )
+    view = MapReminderView(interaction.user.id)
+    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+    view.interaction = interaction
+
+
+@map_reminder_group.command(name="cancel", description="Cancel your ranked map reminder")
+async def map_reminder_cancel(interaction: discord.Interaction):
+    deleted = await db.delete_map_reminder(interaction.user.id)
+    await interaction.response.send_message(embed=create_map_cancel_embed(deleted), ephemeral=True)

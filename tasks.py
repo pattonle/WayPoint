@@ -207,6 +207,7 @@ async def apex_play_monitor():
             session_start_RP = user[9] if len(user) > 9 else None
             session_start_time = user[10] if len(user) > 10 else None
             is_in_game = bool(user[11]) if len(user) > 11 and user[11] is not None else False
+            steam_paused = bool(user[12]) if len(user) > 12 and user[12] is not None else False
 
             if not steam_id:
                 continue
@@ -215,6 +216,11 @@ async def apex_play_monitor():
                 gameid = await api.get_player_game(steam_id)
             except Exception as e:
                 print(f"❌ Failed to get Steam game for {steam_id}: {e}")
+                continue
+
+            if steam_paused:
+                if gameid is None or str(gameid) != "1172470":
+                    await db.set_steam_paused(discord_id, False)
                 continue
 
             if gameid is not None and str(gameid) == '1172470':
@@ -284,8 +290,9 @@ async def apex_play_monitor():
                     source="steam",
                 )
 
-                # Post to server sessions feed if configured
-                if discord_server_id:
+                preferences = await db.get_preferences(discord_id)
+                # Post to the server feed only when the player has opted in.
+                if preferences["public_sessions"] and discord_server_id:
                     server = await db.get_server(discord_server_id)
                     sessions_channel_id = server[3] if server and len(server) > 3 else None
                     if sessions_channel_id:
@@ -296,8 +303,8 @@ async def apex_play_monitor():
                             except Exception as e:
                                 print(f"❌ Failed to post session to channel {sessions_channel_id}: {e}")
 
-                # Also DM the player
-                if user_obj:
+                # Send a session DM only when the player has opted in.
+                if user_obj and preferences["session_dms"]:
                     try:
                         await user_obj.send(embed=summary_embed)
                         print(f"✉️ Sent session summary to {discord_id}: {delta} RP")
@@ -318,7 +325,61 @@ async def apex_play_monitor_error_handler(error):
     print(f"❌ Apex play monitor task error: {error}")
 
 
-CORE_LOOPS = (update_stats_periodically, update_server_stats_periodically, apex_play_monitor)
+@tasks.loop(seconds=60)
+async def map_reminder_monitor():
+    """Deliver one-shot reminders when the ranked map changes to a saved target."""
+    try:
+        await api.fetch_all_data()
+        ranked = api.map_data.get("ranked", {}) if isinstance(api.map_data, dict) else {}
+        current = ranked.get("current", {}) if isinstance(ranked, dict) else {}
+        current_map = current.get("map") if isinstance(current, dict) else None
+        if not current_map:
+            return
+        previous_map = await db.get_ranked_map_state()
+        if previous_map is None:
+            await db.set_ranked_map_state(current_map)
+            return
+        if str(previous_map).casefold() == str(current_map).casefold():
+            return
+
+        delivery_failed = False
+        for discord_id, _, channel_id, map_name in await db.get_map_reminders():
+            if str(map_name).casefold() != str(current_map).casefold():
+                continue
+            if not (await db.get_preferences(discord_id))["map_reminders"]:
+                await db.delete_map_reminder(discord_id)
+                continue
+            channel = bot.get_channel(channel_id)
+            if channel is None:
+                delivery_failed = True
+                continue
+            try:
+                await channel.send(
+                    f"🔔 <@{discord_id}> — **{current_map}** is now the ranked map.",
+                    allowed_mentions=discord.AllowedMentions(users=[discord.Object(id=discord_id)]),
+                )
+            except discord.HTTPException as e:
+                print(f"❌ Could not deliver map reminder to {discord_id}: {e}")
+                delivery_failed = True
+                continue
+            await db.delete_map_reminder(discord_id)
+        if not delivery_failed:
+            await db.set_ranked_map_state(current_map)
+    except Exception as e:
+        print(f"❌ Error in map_reminder_monitor: {e}")
+
+
+@map_reminder_monitor.before_loop
+async def before_map_reminder_monitor():
+    await bot.wait_until_ready()
+
+
+@map_reminder_monitor.error
+async def map_reminder_monitor_error_handler(error):
+    print(f"❌ Map reminder task error: {error}")
+
+
+CORE_LOOPS = (update_stats_periodically, update_server_stats_periodically, apex_play_monitor, map_reminder_monitor)
 OWNER_LOOPS = (thermal_throttle_alert, thermal_throttle_check)
 
 

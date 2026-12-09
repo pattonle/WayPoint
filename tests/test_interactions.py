@@ -48,7 +48,15 @@ class TestInteractions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fields["Apex UID"], "`777`")
         self.assertIn("Inactive", fields["Manual /track"])
         await user.unregister_user.callback(self.i)
+        self.assertIsNotNone(await self.db.get_user(1))
+        confirm = self.i.response.send_message.await_args.kwargs["view"]
+        await confirm.keep.callback(self.i)
+        self.assertIn("still registered", self.i.response.edit_message.await_args.kwargs["embed"].description)
+        self.assertIsNotNone(await self.db.get_user(1))
+        await user.unregister_user.callback(self.i)
+        await self.i.response.send_message.await_args.kwargs["view"].confirm.callback(self.i)
         self.assertIsNone(await self.db.get_user(1))
+        self.assertIn("removed", self.i.response.edit_message.await_args.kwargs["embed"].title)
         await user.unregister_user.callback(self.i)
         self.assertIn("not currently registered", self.i.response.send_message.await_args.args[0])
 
