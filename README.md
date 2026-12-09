@@ -76,7 +76,7 @@ Built with Python 3.11+ and Discord.py, WayPoint uses an SQLite database to stor
 - **Language**: Python 3.11+
 - **Discord API**: discord.py 2.x with app_commands (slash commands)
 - **Database**: SQLite with aiosqlite for async operations
-- **HTTP Client**: requests library for API calls
+- **HTTP Client**: aiohttp with a reusable session and a request timeout
 - **Environment Management**: python-dotenv for configuration
 - **Logging**: Python's native logging module with file output
 
@@ -296,6 +296,8 @@ async def update_server_stats_periodically():
 
 Both tasks start automatically when the bot comes online.
 
+Gateway reconnects do not re-register slash commands or start duplicate loops. On shutdown the bot waits for its jobs to stop before closing the HTTP session. A Steam lookup failure or an unavailable final RP reading leaves an active automatic session open for the next poll.
+
 ---
 
 ## 🔍 Error Handling & Logging
@@ -348,6 +350,19 @@ Contributions are welcome! Whether it's bug fixes, new features, or documentatio
 3. Commit your changes (`git commit -m 'Add some AmazingFeature'`)
 4. Push to the branch (`git push origin feature/AmazingFeature`)
 5. Open a Pull Request
+
+### Running the CI checks locally
+
+The [test workflow](.github/workflows/tests.yml) runs on pushes to `main` and on pull requests. From the repository root, with Python 3.12 in a virtual environment:
+
+```bash
+python -m pip install -r requirements.txt coverage
+python -m compileall -q -f *.py commands tests
+python -m coverage run -m unittest discover -s tests -v
+python -m coverage report --fail-under=90
+```
+
+The 90% gate is **statement coverage across all bot modules**, including slash commands and periodic tasks, not the tests themselves. The suite uses temporary SQLite databases and mocks Discord, Apex, and Steam; no bot token or API keys are needed.
 
 ### Code Style
 - Follow PEP 8 guidelines

@@ -114,6 +114,25 @@ class TestSessionTracking(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sessions[0][5], "manual")
         feed_channel.send.assert_awaited_once()
 
+    async def test_unavailable_final_rp_leaves_session_open_for_retry(self):
+        await self.db.set_session_start(1001, 9500, "2026-01-01T10:00:00")
+        with patch.multiple(tasks, db=self.db, api=self.api), \
+             patch.object(self.api, "get_player_game", AsyncMock(return_value=None)):
+            for result in (ValueError("API down"), {"global": {"rank": {}}}):
+                stats = AsyncMock(side_effect=result) if isinstance(result, Exception) else AsyncMock(return_value=result)
+                with self.subTest(result=result), patch.object(self.api, "fetch_player_stats", stats):
+                    await tasks.apex_play_monitor.coro()
+                    self.assertEqual((await self.db.get_user(1001))[11], 1)
+                    self.assertEqual(await self.db.get_user_sessions(1001), [])
+
+    async def test_steam_session_end_preserves_active_manual_rp_baseline(self):
+        await self.db.update_user_tracking(1001, 8500, "2026-01-01T10:00:00")
+        await self.db.set_session_start(1001, 9000, "2026-01-01T11:00:00")
+        await self.db.set_session_end(1001, 9150)
+        row = await self.db.get_user(1001)
+        self.assertEqual(row[4:6], (8500, "2026-01-01T10:00:00"))
+        self.assertEqual(row[9:12], (None, None, 0))
+
 
 if __name__ == "__main__":
     unittest.main()

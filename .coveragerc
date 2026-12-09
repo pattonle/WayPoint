@@ -1,0 +1,10 @@
+[run]
+source = .
+omit =
+    tests/*
+    .venv/*
+    venv/*
+
+[report]
+precision = 2
+show_missing = True

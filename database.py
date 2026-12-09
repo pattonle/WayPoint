@@ -4,6 +4,11 @@ Database operations using aiosqlite for the WayPoint Discord bot.
 import aiosqlite
 from config import DB_PATH
 
+# Command and task consumers expect this order even after ALTER TABLE migrations.
+USER_COLUMNS = ("discord_id, discord_server_id, apex_uid, platform, current_RP, "
+                "time_registered, stats_message_id, stats_channel_id, steam_id, "
+                "session_start_RP, session_start_time, is_in_game")
+
 
 class Database:
     """Handles all database operations for the bot."""
@@ -96,7 +101,7 @@ class Database:
     async def get_user(self, discord_id):
         """Get a user row by their Discord ID, or None if not found."""
         async with aiosqlite.connect(self.db_path) as db:
-            async with db.execute("SELECT * FROM users WHERE discord_id = ?", (discord_id,)) as cursor:
+            async with db.execute(f"SELECT {USER_COLUMNS} FROM users WHERE discord_id = ?", (discord_id,)) as cursor:
                 return await cursor.fetchone()
 
     async def save_user(self, discord_id, discord_server_id, apex_uid, platform, current_RP=0):
@@ -143,7 +148,8 @@ class Database:
         """Mark the user as not in-game, update current RP, and clear Steam session fields."""
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute(
-                "UPDATE users SET current_RP = ?, session_start_RP = NULL, session_start_time = NULL, is_in_game = 0 WHERE discord_id = ?",
+                """UPDATE users SET current_RP = CASE WHEN time_registered IS NULL THEN ? ELSE current_RP END,
+                          session_start_RP = NULL, session_start_time = NULL, is_in_game = 0 WHERE discord_id = ?""",
                 (final_RP, discord_id)
             )
             await db.commit()
@@ -151,14 +157,14 @@ class Database:
     async def get_all_users(self):
         """Get all users from the database."""
         async with aiosqlite.connect(self.db_path) as db:
-            async with db.execute("SELECT * FROM users") as cursor:
+            async with db.execute(f"SELECT {USER_COLUMNS} FROM users") as cursor:
                 return await cursor.fetchall()
 
     async def get_server_users(self, discord_server_id):
         """Get all users registered in a specific Discord server."""
         async with aiosqlite.connect(self.db_path) as db:
             async with db.execute(
-                "SELECT * FROM users WHERE discord_server_id = ?",
+                f"SELECT {USER_COLUMNS} FROM users WHERE discord_server_id = ?",
                 (discord_server_id,)
             ) as cursor:
                 return await cursor.fetchall()

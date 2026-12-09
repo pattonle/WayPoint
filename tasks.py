@@ -1,6 +1,7 @@
 """
 Periodic tasks for the WayPoint Discord bot using discord.ext.tasks.
 """
+import asyncio
 import discord
 from discord.ext import tasks
 from datetime import datetime, time
@@ -24,6 +25,14 @@ db = None
 api = None
 
 
+async def _notify_owner(text):
+    try:
+        user = await bot.fetch_user(OWNER_DISCORD_ID)
+        await user.send(text)
+    except discord.HTTPException as e:
+        print(f"❌ Could not deliver CPU temperature notification: {e}")
+
+
 @tasks.loop(time=time(hour=9, minute=0, tzinfo=TIMEZONE_ET))
 async def thermal_throttle_check():
     """Send daily Raspberry Pi CPU temperature check to the bot owner."""
@@ -31,8 +40,7 @@ async def thermal_throttle_check():
         return
     cpu_temp = check_cpu_temp()
     if cpu_temp is not None:
-        user = await bot.fetch_user(OWNER_DISCORD_ID)
-        await user.send(f"🤖 Daily CPU Temperature: {cpu_temp.temperature:.1f}°C")
+        await _notify_owner(f"🤖 Daily CPU Temperature: {cpu_temp.temperature:.1f}°C")
 
 
 @thermal_throttle_check.before_loop
@@ -53,13 +61,12 @@ async def thermal_throttle_alert():
         return
     cpu_temp = check_cpu_temp()
     if cpu_temp is not None:
-        user = await bot.fetch_user(OWNER_DISCORD_ID)
         if cpu_temp.temperature >= 80:
-            await user.send(f"🚩 URGENT Warning: CPU temperature is at {cpu_temp.temperature:.1f}°C.")
+            await _notify_owner(f"🚩 URGENT Warning: CPU temperature is at {cpu_temp.temperature:.1f}°C.")
         elif cpu_temp.temperature > 70:
-            await user.send(f"⚠️ Critical Warning: CPU temperature is at {cpu_temp.temperature:.1f}°C.")
+            await _notify_owner(f"⚠️ Critical Warning: CPU temperature is at {cpu_temp.temperature:.1f}°C.")
         elif cpu_temp.temperature >= 65:
-            await user.send(f"🚩 Pi is running hotter than usual. CPU temperature is at {cpu_temp.temperature:.1f}°C.")
+            await _notify_owner(f"🚩 Pi is running hotter than usual. CPU temperature is at {cpu_temp.temperature:.1f}°C.")
 
 
 @thermal_throttle_alert.before_loop
@@ -97,8 +104,8 @@ async def update_stats_periodically():
 
             try:
                 message = await channel.fetch_message(stats_message_id)
-            except discord.NotFound:
-                print(f"❌ Could not find message ID {stats_message_id} in channel ID {stats_channel_id} for user {discord_id}")
+            except discord.HTTPException as e:
+                print(f"❌ Could not fetch stats message {stats_message_id} for user {discord_id}: {e}")
                 continue
 
             now_et = datetime.now(TIMEZONE_ET)
@@ -153,8 +160,8 @@ async def update_server_stats_periodically():
 
             try:
                 message = await channel.fetch_message(apex_server_message_id)
-            except discord.NotFound:
-                print(f"❌ Could not find message ID {apex_server_message_id} in channel ID {apex_server_channel_id} for server {discord_server_id}")
+            except discord.HTTPException as e:
+                print(f"❌ Could not fetch status message {apex_server_message_id} for server {discord_server_id}: {e}")
                 continue
 
             now_et = datetime.now(TIMEZONE_ET)
@@ -229,12 +236,12 @@ async def apex_play_monitor():
                     player_data = await api.fetch_player_stats(apex_uid, platform)
                     global_data = player_data.get('global', {})
                     rank_data = global_data.get('rank', {})
-                    final_rp = int(rank_data.get('rankScore', 0))
+                    final_rp = int(rank_data['rankScore'])
                     player_name = global_data.get('name', player_name)
                     rank_label = f"{rank_data.get('rankName', '')} {rank_data.get('rankDiv', '')}".strip() or None
                 except Exception as e:
                     print(f"❌ Failed to fetch final RP for {apex_uid}: {e}")
-                    final_rp = current_RP if current_RP is not None else 0
+                    continue
 
                 now = datetime.now(TIMEZONE_ET)
                 start_rp = session_start_RP if session_start_RP is not None else (current_RP or 0)
@@ -311,6 +318,10 @@ async def apex_play_monitor_error_handler(error):
     print(f"❌ Apex play monitor task error: {error}")
 
 
+CORE_LOOPS = (update_stats_periodically, update_server_stats_periodically, apex_play_monitor)
+OWNER_LOOPS = (thermal_throttle_alert, thermal_throttle_check)
+
+
 def setup_tasks(bot_instance, db_instance, api_instance):
     """Initialize and start all periodic tasks."""
     global bot, db, api
@@ -318,22 +329,18 @@ def setup_tasks(bot_instance, db_instance, api_instance):
     db = db_instance
     api = api_instance
 
-    if not update_stats_periodically.is_running():
-        update_stats_periodically.start()
-        print("✅ Started stats update task")
+    for loop in CORE_LOOPS + (OWNER_LOOPS if OWNER_DISCORD_ID else ()):
+        if not loop.is_running():
+            loop.start()
+            print(f"✅ Started {loop.coro.__name__}")
 
-    if not update_server_stats_periodically.is_running():
-        update_server_stats_periodically.start()
-        print("✅ Started server stats update task")
 
-    if OWNER_DISCORD_ID:
-        if not thermal_throttle_alert.is_running():
-            thermal_throttle_alert.start()
-            print("✅ Started thermal throttle alert task")
-        if not thermal_throttle_check.is_running():
-            thermal_throttle_check.start()
-            print("✅ Started thermal throttle check task")
-
-    if not apex_play_monitor.is_running():
-        apex_play_monitor.start()
-        print("✅ Started Apex play monitoring task")
+async def stop_tasks():
+    """Wait for active jobs to exit before their API and Discord clients close."""
+    pending = []
+    for loop in CORE_LOOPS + OWNER_LOOPS:
+        task = loop.get_task()
+        if task is not None and not task.done():
+            loop.cancel()
+            pending.append(task)
+    await asyncio.gather(*pending, return_exceptions=True)

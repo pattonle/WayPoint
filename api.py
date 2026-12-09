@@ -43,6 +43,21 @@ class API:
             await self._session.close()
             self._session = None
 
+    async def _get_json(self, url, params=None):
+        session = await self._get_session()
+        try:
+            async with session.get(url, params=params) as resp:
+                resp.raise_for_status()
+                data = await resp.json(content_type=None)
+        except aiohttp.ClientResponseError as error:
+            raise ValueError(f"API returned HTTP {error.status}.") from None
+        except (aiohttp.ClientError, TimeoutError, ValueError):
+            # HTTP exception text and response bodies may contain the authenticated URL.
+            raise ValueError("API request failed or returned invalid JSON.") from None
+        if not isinstance(data, dict) or "Error" in data:
+            raise ValueError("API returned an error or unexpected data.")
+        return data
+
     async def fetch_all_data(self):
         """
         Fetch and update all global API data (predator, map, server).
@@ -54,28 +69,11 @@ class API:
             return
 
         responses = {}
-        session = await self._get_session()
-
         for key, url in API_ENDPOINTS.items():
             try:
-                async with session.get(url) as resp:
-                    try:
-                        data = await resp.json(content_type=None)
-                        if isinstance(data, dict) and "Error" in data:
-                            print(f"⚠️ {key} API returned error: {data['Error']}")
-                            responses[key] = {}
-                        else:
-                            responses[key] = data if isinstance(data, dict) else {}
-                            print(f"✅ Fetched {key} data")
-                    except Exception:
-                        text = await resp.text()
-                        content_type = resp.headers.get('Content-Type', '')
-                        print(f"⚠️ {key} returned non-JSON response (type: {content_type})")
-                        print(f"   Response preview: {text[:200]}")
-                        responses[key] = {}
-            except Exception as e:
-                print(f"❌ Failed to fetch {key} from {url}: {e}")
-                responses[key] = {}
+                responses[key] = await self._get_json(url)
+            except ValueError as e:
+                print(f"❌ Failed to fetch {key}: {e}")
 
         # Preserve previous non-empty data if a single fetch failed
         if responses.get("map"):
@@ -95,15 +93,10 @@ class API:
 
     async def _fetch_bridge(self, params: dict) -> dict:
         """Query the Mozambique Here /bridge endpoint and validate the payload."""
-        session = await self._get_session()
-        async with session.get(PLAYER_BRIDGE_URL, params=params) as resp:
-            resp.raise_for_status()
-            data = await resp.json(content_type=None)
-            if isinstance(data, dict) and "Error" in data:
-                raise ValueError(data["Error"])
-            if not isinstance(data, dict) or "global" not in data:
-                raise ValueError("Unexpected response from Apex API.")
-            return data
+        data = await self._get_json(PLAYER_BRIDGE_URL, params)
+        if not isinstance(data.get("global"), dict):
+            raise ValueError("Unexpected response from Apex API.")
+        return data
 
     async def fetch_player_stats(self, apex_uid, platform):
         """
@@ -116,19 +109,11 @@ class API:
         Returns:
             dict: Player statistics data
         """
-        try:
-            return await self._fetch_bridge({"uid": apex_uid, "platform": platform})
-        except Exception as e:
-            print(f"❌ Failed to fetch player stats for UID {apex_uid}: {e}")
-            raise
+        return await self._fetch_bridge({"uid": apex_uid, "platform": platform})
 
     async def fetch_player_stats_by_name(self, gamertag, platform):
         """Fetch player statistics directly by gamertag and platform."""
-        try:
-            return await self._fetch_bridge({"player": gamertag, "platform": platform})
-        except Exception as e:
-            print(f"❌ Failed to fetch player stats for {gamertag}: {e}")
-            raise
+        return await self._fetch_bridge({"player": gamertag, "platform": platform})
 
     def get_predcap_value(self, platform):
         """
@@ -146,32 +131,24 @@ class API:
         return 0
 
     async def get_player_game(self, player_id):
-        """Return the currently-running Steam gameid string for a player, or None."""
-        if not STEAM_API_KEY:
-            return None
-        session = await self._get_session()
-        params = {"key": STEAM_API_KEY, "steamids": player_id}
-        try:
-            async with session.get(STEAM_PLAYER_SUMMARIES_URL, params=params) as resp:
-                data = await resp.json(content_type=None)
-                players = data.get('response', {}).get('players', [])
-                return players[0].get('gameid') if players else None
-        except Exception as e:
-            print(f"❌ Failed to fetch Steam player data for {player_id}: {e}")
-            return None
+        """Return the visible game, None for idle, or raise if presence is unavailable."""
+        player = await self.get_steam_player(player_id)
+        if not player or (not player.get("gameid") and player.get("communityvisibilitystate") != 3):
+            raise ValueError("Steam game status is unavailable.")
+        return player.get("gameid")
 
     async def _resolve_vanity(self, vanity):
         """Resolve a Steam vanity URL to a SteamID64, or return None."""
         if not STEAM_API_KEY:
             return None
-        session = await self._get_session()
         params = {"key": STEAM_API_KEY, "vanityurl": vanity}
         try:
-            async with session.get(STEAM_RESOLVE_VANITY_URL, params=params) as resp:
-                data = await resp.json(content_type=None)
-                response = data.get('response', {})
-                return response.get('steamid') if response.get('success') == 1 else None
-        except Exception as e:
+            data = await self._get_json(STEAM_RESOLVE_VANITY_URL, params)
+            response = data.get('response')
+            if not isinstance(response, dict):
+                raise ValueError("Unexpected response from Steam.")
+            return response.get('steamid') if response.get('success') == 1 else None
+        except ValueError as e:
             print(f"❌ Failed to resolve vanity URL {vanity}: {e}")
             return None
 
@@ -185,13 +162,14 @@ class API:
             if steam_id is None:
                 return None
 
-        session = await self._get_session()
         params = {"key": STEAM_API_KEY, "steamids": steam_id}
         try:
-            async with session.get(STEAM_PLAYER_SUMMARIES_URL, params=params) as resp:
-                data = await resp.json(content_type=None)
-                players = data.get('response', {}).get('players', [])
-                return players[0] if players else None
-        except Exception as e:
+            data = await self._get_json(STEAM_PLAYER_SUMMARIES_URL, params)
+            response = data.get('response')
+            players = response.get("players") if isinstance(response, dict) else None
+            if not isinstance(players, list) or (players and not isinstance(players[0], dict)):
+                raise ValueError("Unexpected response from Steam.")
+            return players[0] if players else None
+        except ValueError as e:
             print(f"❌ Failed to fetch Steam player summary for {steam_id}: {e}")
             return None

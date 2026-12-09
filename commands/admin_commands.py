@@ -39,12 +39,7 @@ async def apex_status(interaction: discord.Interaction):
 
     apex_server_status_channel = interaction.channel.id
     server = await db.get_server(interaction.guild.id)
-    apex_server_message_id = server[2] if server and len(server) > 2 else None
-
-    await db.save_server_config(
-        discord_server_id=interaction.guild.id,
-        apex_server_channel_id=apex_server_status_channel
-    )
+    apex_server_message_id = server[2] if server and server[1] == apex_server_status_channel else None
 
     channel = bot.get_channel(apex_server_status_channel)
     if not channel:
@@ -56,17 +51,22 @@ async def apex_status(interaction: discord.Interaction):
     formatted_time = now_et.strftime("%m/%d/%Y %I:%M %p").lstrip("0")
     server_embed = create_server_status_embed(formatted_time, api)
 
-    if apex_server_message_id:
-        try:
-            message = await channel.fetch_message(apex_server_message_id)
-            await message.edit(embed=server_embed)
-        except discord.NotFound:
+    try:
+        if apex_server_message_id:
+            try:
+                message = await channel.fetch_message(apex_server_message_id)
+                await message.edit(embed=server_embed)
+            except discord.NotFound:
+                message = await channel.send(embed=server_embed)
+        else:
             message = await channel.send(embed=server_embed)
-    else:
-        message = await channel.send(embed=server_embed)
+    except discord.HTTPException as e:
+        await interaction.followup.send(f"❌ Could not post the status in this channel: {e}", ephemeral=True)
+        return
 
     await db.save_server_config(
         discord_server_id=interaction.guild.id,
+        apex_server_channel_id=apex_server_status_channel,
         apex_server_message_id=message.id
     )
 

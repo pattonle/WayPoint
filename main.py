@@ -5,19 +5,14 @@ A modular Discord bot for tracking Apex Legends statistics and server status.
 import discord
 from discord.ext import commands
 import logging
+from contextlib import closing
 
 from config import DISCORD_TOKEN
 from database import Database
 from api import API
 from commands import setup_all_commands
-from tasks import setup_tasks
+from tasks import setup_tasks, stop_tasks
 
-
-# Set up logging
-handler = logging.FileHandler(filename='discord.log', encoding='utf-8', mode='w')
-discord_logger = logging.getLogger('discord')
-discord_logger.setLevel(logging.DEBUG)
-discord_logger.addHandler(handler)
 
 # Configure bot intents
 intents = discord.Intents.default()
@@ -30,7 +25,17 @@ api = API()
 
 
 class WayPointBot(commands.Bot):
+    async def setup_hook(self):
+        """Initialize once at login, not on every gateway reconnect."""
+        await db.init()
+        await api.fetch_all_data()
+        await setup_all_commands(self, db, api)
+        await self.tree.sync()
+        print("✅ Commands synced with Discord")
+        setup_tasks(self, db, api)
+
     async def close(self):
+        await stop_tasks()
         await api.close()
         await super().close()
 
@@ -41,25 +46,6 @@ bot = WayPointBot(command_prefix='!', intents=intents)
 
 @bot.event
 async def on_ready():
-    """Bot initialization sequence when ready."""
-    print("🤖 Bot is starting up...")
-    
-    # Initialize database
-    await db.init()
-    
-    # Fetch initial API data
-    print("⏳ Fetching initial API data...")
-    await api.fetch_all_data()
-
-    # Set up commands
-    await setup_all_commands(bot, db, api)
-    
-    # Sync commands with Discord (must be done AFTER registering commands)
-    await bot.tree.sync()
-    print("✅ Commands synced with Discord")
-    
-    # Start periodic tasks
-    setup_tasks(bot, db, api)
     print(f'✅ {bot.user.name} is online and connected to Discord!')
 
 
@@ -72,7 +58,8 @@ async def on_guild_join(guild):
 
 # Run the bot
 if __name__ == "__main__":
-    bot.run(DISCORD_TOKEN)
+    with closing(logging.FileHandler('discord.log', encoding='utf-8')) as handler:
+        bot.run(DISCORD_TOKEN, log_handler=handler, log_level=logging.DEBUG)
 
 
 # THINGS TO CONSIDER FOR FUTURE UPDATES

@@ -68,7 +68,7 @@ async def register_user(interaction: discord.Interaction, gamertag: str, platfor
     try:
         player_data = await api.fetch_player_stats_by_name(gamertag, plat)
         global_data = player_data.get('global', {})
-        apex_uid = str(global_data.get('uid', ''))
+        apex_uid = str(global_data.get('uid') or '').strip()
         current_rp = int(global_data.get('rank', {}).get('rankScore', 0) or 0)
         if not apex_uid:
             raise ValueError("UID not returned by Apex API.")

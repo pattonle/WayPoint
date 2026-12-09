@@ -1,6 +1,7 @@
 import os
 import tempfile
 import unittest
+import sqlite3
 from datetime import datetime, timedelta
 
 import config
@@ -49,6 +50,28 @@ class TestDatabase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(sessions), 2)
         self.assertEqual(sessions[0][5], "manual")
         self.assertEqual(totals, (2, 190, 240, -50))
+
+    async def test_migrated_rows_keep_the_same_layout_as_new_users(self):
+        # Older installations had the timestamp before the later platform/RP columns.
+        legacy = Database(os.path.join(self._tmpdir.name, "legacy.db"))
+        with sqlite3.connect(legacy.db_path) as conn:
+            conn.executescript("""
+                CREATE TABLE users (discord_id INTEGER PRIMARY KEY, discord_server_id INTEGER,
+                                    apex_uid TEXT, time_registered TIMESTAMP);
+                INSERT INTO users VALUES (1, 2, 'uid', '2025-01-01');
+                CREATE TABLE servers (discord_server_id INTEGER PRIMARY KEY,
+                                      apex_server_channel_id INTEGER, apex_server_message_id INTEGER);
+            """)
+        await legacy.init()
+        await legacy.init()
+        await legacy.save_user(1, 2, "uid", "PC")
+        await legacy.update_user_stats_message(1, 3, 4)
+        expected = (1, 2, "uid", "PC", None, "2025-01-01", 3, 4, None, None, None, 0)
+        self.assertEqual(await legacy.get_user(1), expected)
+        self.assertEqual(await legacy.get_all_users(), [expected])
+        self.assertEqual(await legacy.get_server_users(2), [expected])
+        await legacy.save_server_config(2, sessions_channel_id=5)
+        self.assertEqual(await legacy.get_all_servers(), [(2, None, None, 5)])
 
 
 if __name__ == "__main__":

@@ -183,12 +183,20 @@ def create_leaderboard_embed(guild_name: str, entries: list[dict], formatted_tim
 
     medals = {1: "🥇", 2: "🥈", 3: "🥉"}
     lines = []
+    used = 0
     for idx, entry in enumerate(entries, start=1):
         prefix = medals.get(idx, f"`#{idx}`")
-        lines.append(
+        line = (
             f"{prefix} **{entry['display_name']}** (`{entry['apex_name']}` · {entry['platform']})\n"
             f"   └ `{entry['rank_label']}` — **{entry['rp']:,} RP**"
         )
+        remaining = len(entries) - idx
+        suffix = f"\n… {remaining} more" if remaining else ""
+        if used + len(line) + len(suffix) > 4096:
+            lines.append(f"… {remaining + 1} more")
+            break
+        lines.append(line)
+        used += len(line) + 1
 
     embed.description = "\n".join(lines)
     embed.set_footer(text=f"last updated {formatted_time} ET")
@@ -300,20 +308,25 @@ def create_server_status_embed(formatted_time, api):
         colour=discord.Colour.blue()
     )
 
-    def _add_server_section(title: str, data_dict: dict, include_flags: bool):
-        server_embed.add_field(name=title, value="", inline=False)
+    def _add_server_section(title: str, data_dict: dict, include_flags: bool, sections_left: int):
+        # Reserve a header and at least one status field for each remaining service.
+        available = 25 - len(server_embed.fields) - 1 - 2 * sections_left
+        omitted = max(0, len(data_dict) - available) if isinstance(data_dict, dict) else 0
+        server_embed.add_field(name=title, value=f"… {omitted} more not shown" if omitted else "\u200b", inline=False)
         if not isinstance(data_dict, dict) or not data_dict:
             server_embed.add_field(name="Status", value="```⚪ UNAVAILABLE```", inline=True)
             return
-        for key, data in data_dict.items():
+        for idx, (key, data) in enumerate(data_dict.items()):
+            if idx >= available:
+                break
             status = str(data.get('Status', 'UNKNOWN')).upper() if isinstance(data, dict) else "UNKNOWN"
             emoji = status_emojis.get(status, "⚪")
             name = f"{region_flags.get(key.upper(), '❓')} {key}" if include_flags else f"{key}"
             server_embed.add_field(name=name, value=f"```{emoji} {status}```", inline=True)
 
-    _add_server_section("🛠️ **___MATCHMAKING SERVERS___**", api.matchmaking_server_data, True)
-    _add_server_section("🔗 **___CROSSPLAY SERVERS___**", api.crossplay_server_data, True)
-    _add_server_section("🎮 **___CONSOLE SERVERS___**", api.console_server_data, False)
+    _add_server_section("🛠️ **___MATCHMAKING SERVERS___**", api.matchmaking_server_data, True, 2)
+    _add_server_section("🔗 **___CROSSPLAY SERVERS___**", api.crossplay_server_data, True, 1)
+    _add_server_section("🎮 **___CONSOLE SERVERS___**", api.console_server_data, False, 0)
 
     server_embed.set_footer(text=f"last updated {formatted_time} ET")
     server_embed.set_thumbnail(
