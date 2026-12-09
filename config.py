@@ -27,6 +27,19 @@ API_ENDPOINTS = {
 PLAYER_BRIDGE_URL = f"https://api.mozambiquehe.re/bridge?auth={APEX_API_KEY}"
 STEAM_PLAYER_SUMMARIES_URL = "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/"
 STEAM_RESOLVE_VANITY_URL = "https://api.steampowered.com/ISteamUser/ResolveVanityURL/v1/"
+# Community-maintained current season dates (no key required)
+SEASON_API_URL = "https://api.jumpmaster.xyz/seasons/Current"
+# Public rank badge images from the Apex API (no key required); charts show each tier's entry badge
+RANK_BADGE_URL = "https://api.mozambiquehe.re/assets/ranks/{}.png"
+RANK_BADGE_FILES = {
+    "Rookie": "rookie4",
+    "Bronze": "bronze4",
+    "Silver": "silver4",
+    "Gold": "gold4",
+    "Platinum": "platinum4",
+    "Diamond": "diamond4",
+    "Master": "master",
+}
 
 # Ranked RP tier thresholds (ordered highest to lowest, excluding Predator cap)
 RANK_THRESHOLDS = [

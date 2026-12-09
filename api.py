@@ -1,17 +1,24 @@
 """
 API operations using aiohttp for the WayPoint Discord bot.
 """
+import asyncio
 import aiohttp
 from datetime import datetime, timedelta
 from config import (
     API_ENDPOINTS,
     PLAYER_BRIDGE_URL,
+    RANK_BADGE_FILES,
+    RANK_BADGE_URL,
+    SEASON_API_URL,
     STEAM_API_KEY,
     STEAM_PLAYER_SUMMARIES_URL,
     STEAM_RESOLVE_VANITY_URL,
 )
+from seasons import parse_season
 
 DEFAULT_TIMEOUT = aiohttp.ClientTimeout(total=10)
+MAX_BADGE_BYTES = 512 * 1024
+BADGE_RETRY_DELAY = timedelta(minutes=30)
 
 
 class API:
@@ -27,6 +34,9 @@ class API:
         self.matchmaking_server_data = {}
         self.crossplay_server_data = {}
         self.console_server_data = {}
+        self.current_season = None
+        self.rank_badges = {}
+        self._badge_retry_at = None
         self.last_fetch = None
         self.last_fetch_success = None
         self.cache_duration = timedelta(seconds=30)
@@ -93,6 +103,47 @@ class API:
             self.last_fetch_success = now
         self.last_fetch = now
         print(f"✅ API data updated at {now.strftime('%I:%M:%S %p')}")
+
+    async def fetch_current_season(self):
+        """Refresh the current season's dates, keeping the last good copy if the request fails."""
+        try:
+            self.current_season = parse_season(await self._get_json(SEASON_API_URL))
+        except ValueError as e:
+            print(f"❌ Failed to fetch season dates: {e}")
+        return self.current_season
+
+    async def _get_png(self, url):
+        session = await self._get_session()
+        try:
+            async with session.get(url) as resp:
+                resp.raise_for_status()
+                if resp.content_type != "image/png":
+                    raise ValueError("Badge is not a PNG image.")
+                data = bytearray()
+                async for chunk in resp.content.iter_chunked(64 * 1024):
+                    data += chunk
+                    if len(data) > MAX_BADGE_BYTES:
+                        raise ValueError("Badge image is too large.")
+        except (aiohttp.ClientError, TimeoutError):
+            raise ValueError("Badge download failed.") from None
+        return bytes(data)
+
+    async def fetch_rank_badges(self):
+        """Download each tier's rank badge PNG once; retry missing badges after a cooldown."""
+        missing = [tier for tier in RANK_BADGE_FILES if tier not in self.rank_badges]
+        now = datetime.now()
+        if not missing or (self._badge_retry_at is not None and now < self._badge_retry_at):
+            return self.rank_badges
+        results = await asyncio.gather(
+            *(self._get_png(RANK_BADGE_URL.format(RANK_BADGE_FILES[tier])) for tier in missing),
+            return_exceptions=True,
+        )
+        for tier, result in zip(missing, results):
+            if isinstance(result, bytes):
+                self.rank_badges[tier] = result
+        failed = len(self.rank_badges) < len(RANK_BADGE_FILES)
+        self._badge_retry_at = now + BADGE_RETRY_DELAY if failed else None
+        return self.rank_badges
 
     async def _fetch_bridge(self, params: dict) -> dict:
         """Query the Mozambique Here /bridge endpoint and validate the payload."""

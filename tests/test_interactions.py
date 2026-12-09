@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 
+import progress
 from api import API
 from commands import admin_commands as admin, user_commands as user
 from database import Database
@@ -20,9 +21,11 @@ class TestInteractions(unittest.IsolatedAsyncioTestCase):
         self.bot = MagicMock()
         self.api = API()
         self.api.fetch_all_data = AsyncMock()
-        self.payload = {"global": {"uid": 777, "name": "Ace", "rank": {"rankScore": 9100, "rankName": "Platinum"}}}
+        self.payload = {"global": {"uid": 777, "name": "Ace",
+                                   "rank": {"rankScore": 9100, "rankName": "Platinum", "rankDiv": 4}}}
         self.api.fetch_player_stats = AsyncMock(return_value=self.payload)
         self.api.fetch_player_stats_by_name = AsyncMock(return_value=self.payload)
+        self.api.fetch_rank_badges = AsyncMock(return_value={})
         self.api.get_steam_player = AsyncMock(return_value={"steamid": "123", "personaname": "Ace", "avatar": "https://example.org/a"})
         for module in (admin, user):
             self.enterContext(patch.multiple(module, bot=self.bot, db=self.db, api=self.api))
@@ -66,29 +69,38 @@ class TestInteractions(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.db.get_user(1))
         self.assertIn("Failed to register", self.i.followup.send.await_args.args[0])
 
-    async def test_stats_reuses_public_message_but_friend_lookup_stays_private(self):
+    async def test_stats_posts_live_summary_but_friend_lookup_stays_private(self):
         await self.register()
+        old_panel = self.bot.get_partial_messageable.return_value.get_partial_message.return_value
+        old_panel.delete = AsyncMock()
         await user.stats.callback(self.i)
-        self.assertEqual((await self.db.get_user(1))[6:8], (99, 42))
-        self.channel.fetch_message.return_value.id = 99
+        self.i.response.defer.assert_awaited_with(ephemeral=True, thinking=True)
+        posted = self.channel.send.await_args.kwargs
+        self.assertIsInstance(posted["view"], progress.ProgressPanelView)
+        self.assertEqual({f.name: f.value for f in posted["embed"].fields}["🏆 Rank"], "Platinum IV")
+        self.assertIn("Live summary posted in <#42>", self.i.followup.send.await_args.args[0])
+        self.assertEqual(await self.db.get_progress_panel(1), (2, 42, 99, None, "Platinum|4|9100"))
         await user.stats.callback(self.i)
-        self.channel.fetch_message.assert_awaited_once_with(99)
-        self.channel.fetch_message.return_value.edit.assert_awaited_once()
+        self.bot.get_partial_messageable.assert_called_with(42, guild_id=2)
+        old_panel.delete.assert_awaited_once()
+        self.assertEqual(self.channel.send.await_count, 2)
+
         self.i.user = SimpleNamespace(id=3, display_name="Bob")
         await user.stats.callback(self.i, player=SimpleNamespace(id=1, display_name="Alice"))
-        self.assertTrue(self.i.followup.send.await_args.kwargs["ephemeral"])
-        self.assertIn("Ace", self.i.followup.send.await_args.kwargs["embed"].description)
-        self.channel.send.assert_awaited_once()
+        reply = self.i.followup.send.await_args.kwargs
+        self.assertTrue(reply["ephemeral"])
+        self.assertNotIn("file", reply)
+        self.assertEqual(reply["embed"].author.name, "Ace · PC")
+        self.assertEqual(self.channel.send.await_count, 2)
 
-    async def test_stats_recovers_deleted_message_and_handles_missing_permissions(self):
+    async def test_stats_adopts_old_stats_message_even_without_permission_to_post(self):
         await self.register()
         await self.db.update_user_stats_message(1, 33, 42)
-        self.channel.fetch_message.side_effect = discord.NotFound(MagicMock(status=404), "missing")
-        await user.stats.callback(self.i)
-        self.assertEqual((await self.db.get_user(1))[6], 99)
         self.channel.send.side_effect = discord.Forbidden(MagicMock(status=403), "forbidden")
         await user.stats.callback(self.i)
-        self.assertIn("permissions", self.i.followup.send.await_args.args[0])
+        self.assertIn("can't post here", self.i.followup.send.await_args.args[0])
+        self.assertEqual(await self.db.get_progress_panel(1), (2, 42, 33, progress.LEGACY_PANEL, None))
+        self.assertEqual((await self.db.get_user(1))[6:8], (None, None))
 
     async def test_lookup_reuses_player_payload_and_reports_api_errors(self):
         await user.lookup.callback(self.i, "Ace", self.pc)

@@ -1,8 +1,11 @@
+import asyncio
 import os
 import sqlite3
 import tempfile
 import unittest
-from datetime import datetime, timedelta
+from contextlib import redirect_stdout
+from io import BytesIO, StringIO
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -10,11 +13,13 @@ import discord
 from PIL import Image
 
 import config
+import progress
 import tasks
-from analytics import observed_rp_points, summarize_observed_points
+from analytics import observed_rp_points, summarize_observed_points, summarize_play_time
 from charts import create_rp_chart
 from commands import admin_commands, user_commands
 from database import Database
+from seasons import Season
 
 
 def reply_text(mock):
@@ -51,7 +56,8 @@ class TestFeatureDatabase(unittest.IsolatedAsyncioTestCase):
 
     async def test_season_configuration_and_window_queries(self):
         await self.db.save_season(2, "2026-03-01", "Split 2")
-        self.assertEqual(await self.db.get_season(2), ("2026-03-01", "Split 2"))
+        self.assertEqual((await self.db.get_season(2))[:2], ("2026-03-01", "Split 2"))
+        self.assertIsNotNone((await self.db.get_season(2))[2])
         first = datetime(2026, 3, 1, 12, tzinfo=config.TIMEZONE_ET)
         await self.db.record_session(1, 2, 9000, 9100, first - timedelta(hours=1), first, "manual")
         await self.db.record_session(1, 2, 9100, 9050, first + timedelta(days=1), first + timedelta(days=1, hours=1))
@@ -125,14 +131,32 @@ class TestProgressAnalytics(unittest.TestCase):
         self.assertEqual([rp for _, rp in points], [10000, 10050, 10100, 10200])
         self.assertEqual(summarize_observed_points(points)["change"], 200)
 
-    def test_chart_requires_multiple_points_and_produces_png(self):
+    def test_play_time_merges_overlaps_and_skips_sessions_before_the_split(self):
+        since = datetime(2026, 1, 1, tzinfo=config.TIMEZONE_ET)
+        sessions = [
+            (9000, 9100, 100, since - timedelta(hours=1), since + timedelta(hours=1), "manual"),
+            (10000, 10100, 100, since + timedelta(hours=2), since + timedelta(hours=4), "manual"),
+            (10050, 10200, 150, since + timedelta(hours=3), since + timedelta(hours=5), "steam"),
+            (10200, 10150, -50, since + timedelta(days=1), since + timedelta(days=1, minutes=30), "steam"),
+        ]
+        self.assertEqual(summarize_play_time(sessions, since), {"sessions": 2, "seconds": 3.5 * 3600, "rp_change": 150})
+        self.assertIsNone(summarize_play_time(sessions[:1], since))
+
+    def test_chart_requires_multiple_points_and_draws_rank_badges(self):
         start = datetime(2026, 1, 1, tzinfo=config.TIMEZONE_ET)
         with self.assertRaises(ValueError):
             create_rp_chart([(start, 9000)], "Season")
-        image_bytes = create_rp_chart([(start, 9000), (start + timedelta(days=1), 9250)], "Split")
-        image = Image.open(image_bytes)
-        self.assertEqual(image.format, "PNG")
-        self.assertGreater(image.width, image.height)
+        points = [(start, 7600), (start + timedelta(days=1), 8300)]
+        badge = BytesIO()
+        Image.new("RGBA", (64, 64), (255, 0, 255, 255)).save(badge, "PNG")
+        plain = Image.open(create_rp_chart(points, "Split"))
+        badged = Image.open(create_rp_chart(points, "Split", {"Gold": badge.getvalue(), "Platinum": b"not a png"},
+                                            highlight_latest=True))
+        self.assertEqual(plain.format, "PNG")
+        self.assertGreater(plain.width, plain.height)
+        magenta = (255, 0, 255)
+        self.assertNotIn(magenta, {colour for _, colour in plain.convert("RGB").getcolors(1 << 20)})
+        self.assertIn(magenta, {colour for _, colour in badged.convert("RGB").getcolors(1 << 20)})
 
 
 class TestFeatureCommands(unittest.IsolatedAsyncioTestCase):
@@ -145,7 +169,11 @@ class TestFeatureCommands(unittest.IsolatedAsyncioTestCase):
         self.api = MagicMock()
         self.api.map_data = {"ranked": {"current": {"map": "World's Edge"}, "next": {"map": "Olympus"}}}
         self.api.last_fetch_success = None
+        self.api.current_season = None
         self.api.fetch_all_data = AsyncMock()
+        self.api.fetch_player_stats = AsyncMock(return_value=self.rank_payload(9150))
+        self.api.fetch_rank_badges = AsyncMock(return_value={})
+        self.api.get_predcap_value.return_value = 17500
         self.bot = MagicMock()
         user_commands.bot, user_commands.db, user_commands.api = self.bot, self.db, self.api
         admin_commands.bot, admin_commands.db, admin_commands.api = self.bot, self.db, self.api
@@ -159,6 +187,12 @@ class TestFeatureCommands(unittest.IsolatedAsyncioTestCase):
         self.i.app_permissions = SimpleNamespace(send_messages=True, embed_links=True)
         self.i.response.edit_message = AsyncMock()
         self.i.edit_original_response = AsyncMock()
+
+    @staticmethod
+    def rank_payload(score, name="Platinum", div=4):
+        image = f"https://api.mozambiquehe.re/assets/ranks/{name.lower()}{div}.png"
+        return {"global": {"name": "AceTTV", "rank": {"rankName": name, "rankDiv": div, "rankScore": score,
+                                                       "rankImg": image}}}
 
     async def register_session(self, start_days_ago=1, start_rp=9000, end_rp=9150):
         start = datetime.now(config.TIMEZONE_ET) - timedelta(days=start_days_ago)
@@ -294,13 +328,15 @@ class TestFeatureCommands(unittest.IsolatedAsyncioTestCase):
         await admin_commands.season.callback(self.i, "2099-01-01")
         self.assertIn("future", self.i.response.send_message.await_args.args[0])
         await admin_commands.season.callback(self.i, "2026-01-01", "Split 1")
-        self.assertEqual(await self.db.get_season(2), ("2026-01-01", "Split 1"))
+        self.assertEqual((await self.db.get_season(2))[:2], ("2026-01-01", "Split 1"))
+        self.assertIn("Automatic dates take over", reply_text(self.i.response.send_message))
         await self.db.save_server_config(2, apex_server_channel_id=13, sessions_channel_id=14)
         self.bot.get_channel.return_value = None
         await admin_commands.doctor.callback(self.i)
         fields = {field.name: field.value for field in self.i.followup.send.await_args.kwargs["embed"].fields}
         self.assertIsInstance(self.i.followup.send.await_args.kwargs["view"], admin_commands.DoctorView)
         self.assertIn("Apex API data", fields)
+        self.assertIn("Unavailable", fields["Season dates"])
         self.assertIn("Status feed · server 2", fields)
         self.assertIn("not cached", fields["Status feed · server 2"])
         await admin_commands.backup_check.callback(self.i)
@@ -349,7 +385,8 @@ class TestFeatureCommands(unittest.IsolatedAsyncioTestCase):
         await self.register_session(start_days_ago=2, start_rp=8500, end_rp=8700)
         await user_commands.progress.callback(self.i)
         view = self.i.response.send_message.await_args.kwargs["view"]
-        self.assertEqual([item.label for item in view.children], ["Split 2", "30 days", "7 days"])
+        self.assertEqual([item.label for item in view.children],
+                         ["Split 2", "30 days", "7 days", "Post live summary here"])
         self.assertTrue(self.button(view, "Split 2").disabled)
         await self.button(view, "7 days").callback(self.i)
         edit = self.i.response.edit_message.await_args.kwargs
@@ -362,6 +399,7 @@ class TestFeatureCommands(unittest.IsolatedAsyncioTestCase):
         self.i.user = viewer
         await user_commands.progress.callback(self.i, player=SimpleNamespace(id=1, display_name="Ace"))
         view = self.i.response.send_message.await_args.kwargs["view"]
+        self.assertNotIn("Post live summary here", [item.label for item in view.children])
         await self.db.update_preferences(1, share_history=False)
         await self.button(view, "30 days").callback(self.i)
         self.assertIn("chosen not to share", self.i.response.edit_message.await_args.kwargs["content"])
@@ -472,6 +510,256 @@ class TestFeatureCommands(unittest.IsolatedAsyncioTestCase):
             await view.backup.callback(self.i)
         self.assertIn("Could not create", self.i.edit_original_response.await_args.kwargs["embed"].description)
 
+    def live_channel(self, *message_ids):
+        channel = MagicMock()
+        channel.id, channel.mention = 3, "<#3>"
+        channel.send = AsyncMock(side_effect=[SimpleNamespace(id=message_id) for message_id in message_ids])
+        message = channel.get_partial_message.return_value
+        message.edit, message.delete = AsyncMock(), AsyncMock()
+        self.i.channel = channel
+        self.bot.get_partial_messageable.return_value = channel
+        self.bot.get_guild.return_value.get_member.side_effect = lambda member_id: SimpleNamespace(
+            id=member_id, display_name=f"Player {member_id}"
+        )
+        return channel, message
+
+    def post(self, channel):
+        return progress.post_progress_panel(
+            self.bot, self.db, self.api, self.i.user, 2, channel, progress.ProgressPanelView(self.bot, self.db)
+        )
+
+    def detect_season(self):
+        now = datetime.now(timezone.utc)
+        self.api.current_season = Season(31, "Cipher", now - timedelta(days=40), now - timedelta(days=5),
+                                         now + timedelta(days=50))
+        return self.api.current_season.ranked_window(now)
+
+    async def test_live_summary_shows_rank_and_split_and_redraws_after_session(self):
+        window = self.detect_season()
+        await self.register_session()
+        channel, message = self.live_channel(100, 101)
+        await user_commands.progress.callback(self.i)
+        self.assertIn("Season 31: Cipher · Split 2", reply_text(self.i.response.send_message))
+        self.assertIn("Ends", reply_text(self.i.response.send_message))
+        view = self.i.response.send_message.await_args.kwargs["view"]
+        await self.button(view, "Post live summary here").callback(self.i)
+        self.i.response.defer.assert_awaited_with()
+        posted = channel.send.await_args.kwargs
+        self.assertEqual(posted["file"].filename, "rp-progress.png")
+        self.assertIsInstance(posted["view"], progress.ProgressPanelView)
+        embed = posted["embed"]
+        self.assertEqual(embed.footer.text, progress.PANEL_FOOTER)
+        self.assertEqual(embed.author.name, "AceTTV · PC")
+        self.assertEqual(embed.thumbnail.url, "https://api.mozambiquehe.re/assets/ranks/platinum4.png")
+        self.assertEqual({f.name: f.value for f in embed.fields}, {
+            "🏆 Rank": "Platinum IV",
+            "🌟 Ranked points": "9,150 RP",
+            "🎯 RP to Diamond": "2,850 RP",
+            "📈 Season 31: Cipher · Split 2": "9,000 → 9,150 RP (+150)",
+            "⛰️ Peak": "9,150 RP",
+            "🎮 Played": "1 session · 1h",
+            "⚡ Avg RP/hour": "+150.0 RP/hr",
+            "Ends": embed.fields[-1].value,
+        })
+        self.api.fetch_rank_badges.assert_awaited()
+        self.assertIn("Live summary posted in <#3>", self.i.followup.send.await_args.args[0])
+        self.assertEqual(await self.db.get_progress_panel(1), (2, 3, 100, window.key, "Platinum|4|9150"))
+        await self.button(view, "Post live summary here").callback(self.i)
+        self.assertEqual((await self.db.get_progress_panel(1))[2], 101)
+        channel.get_partial_message.assert_called_with(100)
+        message.delete.assert_awaited_once()
+
+        controls = user_commands.SessionControlsView()
+        await controls.toggle.callback(self.i)
+        self.api.fetch_player_stats.return_value = self.rank_payload(9300)
+        await controls.toggle.callback(self.i)
+        channel.get_partial_message.assert_called_with(101)
+        edit = message.edit.await_args.kwargs
+        self.assertIsInstance(edit["view"], progress.ProgressPanelView)
+        self.assertEqual(edit["attachments"][0].filename, "rp-progress.png")
+        fields = {f.name: f.value for f in edit["embed"].fields}
+        self.assertEqual(fields["📈 Season 31: Cipher · Split 2"], "9,000 → 9,300 RP (+300)")
+        self.assertEqual(fields["🎮 Played"][:10], "2 sessions")
+        self.assertEqual((await self.db.get_progress_panel(1))[4], "Platinum|4|9300")
+
+        message.edit.side_effect = discord.NotFound(MagicMock(status=404), "deleted")
+        self.assertFalse(await progress.refresh_progress_panel(self.bot, self.db, self.api, 1))
+        self.assertIsNone(await self.db.get_progress_panel(1))
+
+    async def test_live_summary_redraws_only_when_the_live_rank_changes(self):
+        channel, message = self.live_channel(100)
+        self.api.fetch_player_stats.side_effect = ValueError("Apex API unavailable")
+        await self.post(channel)
+        embed = channel.send.await_args.kwargs["embed"]
+        self.assertIn("Live rank is unavailable", embed.description)
+        self.assertIsNone(embed.thumbnail.url)
+        self.assertIsNone((await self.db.get_progress_panel(1))[4])
+        with redirect_stdout(StringIO()):
+            await progress.refresh_changed_progress_panels(self.bot, self.db, self.api, check_rank=True)
+        message.edit.assert_not_awaited()
+
+        self.api.fetch_player_stats.side_effect = None
+        await progress.refresh_changed_progress_panels(self.bot, self.db, self.api, check_rank=True)
+        message.edit.assert_awaited_once()
+        self.assertEqual(self.api.fetch_player_stats.await_count, 3)
+        await progress.refresh_changed_progress_panels(self.bot, self.db, self.api, check_rank=True)
+        message.edit.assert_awaited_once()
+
+        self.api.fetch_player_stats.return_value = self.rank_payload(16100, "Master", 0)
+        await progress.refresh_changed_progress_panels(self.bot, self.db, self.api)
+        message.edit.assert_awaited_once()
+        await progress.refresh_changed_progress_panels(self.bot, self.db, self.api, check_rank=True)
+        self.assertEqual(message.edit.await_count, 2)
+        embed = message.edit.await_args.kwargs["embed"]
+        fields = {f.name: f.value for f in embed.fields}
+        self.assertEqual(fields["🏆 Rank"], "Master")
+        self.assertEqual(fields["🎯 RP to Predator"], "1,400 RP")
+        self.assertEqual(embed.thumbnail.url, "https://api.mozambiquehe.re/assets/ranks/master0.png")
+        self.assertEqual((await self.db.get_progress_panel(1))[4], "Master|0|16100")
+
+    async def test_minute_loop_adopts_old_stats_messages_and_survives_a_failing_panel(self):
+        channel, message = self.live_channel(100)
+        await self.db.save_user(5, 2, "friend", "PC", 9000)
+        await self.post(channel)
+        await self.db.update_user_stats_message(1, 50, 3)
+        await self.db.update_user_stats_message(5, 51, 3)
+
+        async def player_stats(uid, platform):
+            if uid == "uid":
+                raise RuntimeError("unexpected payload")
+            return self.rank_payload(9000)
+        self.api.fetch_player_stats = AsyncMock(side_effect=player_stats)
+        with patch.multiple(tasks, bot=self.bot, db=self.db, api=self.api), redirect_stdout(StringIO()) as output:
+            await tasks.update_stats_periodically.coro()
+        self.api.fetch_all_data.assert_awaited_once()
+        self.assertIn("Failed to check the live summary for 1", output.getvalue())
+        channel.get_partial_message.assert_any_call(50)
+        message.delete.assert_awaited_once()
+        self.assertEqual((await self.db.get_progress_panel(1))[2], 100)
+        self.assertEqual(await self.db.get_progress_panel(5), (2, 3, 51, None, "Platinum|4|9000"))
+        channel.get_partial_message.assert_called_with(51)
+        self.assertIsInstance(message.edit.await_args.kwargs["view"], progress.ProgressPanelView)
+        self.assertIn("Player 5", message.edit.await_args.kwargs["embed"].title)
+        for discord_id in (1, 5):
+            self.assertEqual((await self.db.get_user(discord_id))[6:8], (None, None))
+
+    async def test_live_summary_follows_owner_privacy_removal_and_unregister(self):
+        channel, message = self.live_channel(100, 101, 102)
+        await self.post(channel)
+        panel_view = progress.ProgressPanelView(self.bot, self.db)
+        self.assertIsNone(panel_view.timeout)
+        self.i.message = SimpleNamespace(id=100)
+        self.i.user = SimpleNamespace(id=5, display_name="Friend")
+        await panel_view.remove.callback(self.i)
+        self.assertIn("Only the player", self.i.response.send_message.await_args.args[0])
+        self.assertIsNotNone(await self.db.get_progress_panel(1))
+        self.i.user = SimpleNamespace(id=1, display_name="Ace")
+        await panel_view.remove.callback(self.i)
+        self.assertIn("removed", self.i.followup.send.await_args.args[0])
+        self.assertIsNone(await self.db.get_progress_panel(1))
+
+        await self.register_session()
+        await self.post(channel)
+        await user_commands.preferences.callback(self.i, share_history=False)
+        edit = message.edit.await_args.kwargs
+        self.assertEqual(edit["attachments"], [])
+        self.assertIn(progress.HISTORY_HIDDEN_NOTE, edit["embed"].description)
+        self.assertEqual([f.name for f in edit["embed"].fields], ["🏆 Rank", "🌟 Ranked points", "🎯 RP to Diamond"])
+        self.assertEqual((await self.db.get_progress_panel(1))[3], progress.HIDDEN_HISTORY)
+        self.assertIn(progress.HISTORY_HIDDEN_NOTE, await self.post(channel))
+        self.assertIsNone(channel.send.await_args.kwargs["file"])
+        await user_commands.preferences.callback(self.i)
+        preference_view = self.i.response.send_message.await_args.kwargs["view"]
+        await self.button(preference_view, "Share history").callback(self.i)
+        self.assertEqual(message.edit.await_args.kwargs["attachments"][0].filename, "rp-progress.png")
+        self.assertIsNone((await self.db.get_progress_panel(1))[3])
+
+        await user_commands.ConfirmUnregisterView(1).confirm.callback(self.i)
+        self.assertIsNone(await self.db.get_progress_panel(1))
+        self.assertEqual(message.delete.await_count, 3)
+        self.assertIn("Register first", await self.post(channel))
+        await self.db.save_user(1, 2, "uid", "PC", 9000)
+        channel.send.side_effect = discord.Forbidden(MagicMock(status=403), "missing access")
+        self.assertIn("can't post here", await self.post(channel))
+
+    async def test_live_summary_is_never_orphaned_by_races_or_failed_updates(self):
+        self.addCleanup(progress._panel_locks.clear)
+        channel, message = self.live_channel(100, 101, 102)
+        await asyncio.gather(self.post(channel), self.post(channel))
+        self.assertEqual((await self.db.get_progress_panel(1))[2], 101)
+        channel.get_partial_message.assert_called_once_with(100)
+
+        message.delete.side_effect = discord.HTTPException(MagicMock(status=500), "unavailable")
+        self.assertIn("couldn't remove your previous", await self.post(channel))
+        channel.get_partial_message.assert_called_with(102)
+        self.assertEqual((await self.db.get_progress_panel(1))[2], 101)
+        message.edit.side_effect = discord.HTTPException(MagicMock(status=500), "unavailable")
+        with redirect_stdout(StringIO()):
+            await user_commands.preferences.callback(self.i, share_history=False)
+        self.assertEqual(self.i.followup.send.await_args.args[0], user_commands.LIVE_PANEL_HIDE_RETRY_NOTE)
+        self.i.message = SimpleNamespace(id=101)
+        await progress.ProgressPanelView(self.bot, self.db).remove.callback(self.i)
+        self.assertIn("couldn't delete", self.i.followup.send.await_args.args[0])
+        message.edit.side_effect = None
+        await progress.refresh_changed_progress_panels(self.bot, self.db, self.api)
+        self.assertEqual((await self.db.get_progress_panel(1))[3], progress.HIDDEN_HISTORY)
+
+        await user_commands.ConfirmUnregisterView(1).confirm.callback(self.i)
+        self.assertEqual(self.i.followup.send.await_args.args[0], user_commands.LIVE_PANEL_DELETE_RETRY_NOTE)
+        self.assertIsNotNone(await self.db.get_progress_panel(1))
+        message.delete.side_effect = None
+        await progress.refresh_changed_progress_panels(self.bot, self.db, self.api)
+        self.assertIsNone(await self.db.get_progress_panel(1))
+
+        thread = MagicMock(spec=discord.Thread)
+        self.assertIn("threads", await progress.post_progress_panel(
+            self.bot, self.db, self.api, self.i.user, 2, thread, progress.ProgressPanelView(self.bot, self.db)
+        ))
+
+    async def test_live_summary_the_bot_can_no_longer_reach_is_dropped_not_retried_forever(self):
+        channel, message = self.live_channel(100)
+        await self.db.save_progress_panel(1, 2, 3, 50, progress.LEGACY_PANEL)
+        message.delete.side_effect = discord.Forbidden(MagicMock(status=403), "Missing Access")
+        with redirect_stdout(StringIO()):
+            self.assertIn("Live summary posted", await self.post(channel))
+        self.assertEqual((await self.db.get_progress_panel(1))[2], 100)
+
+        message.edit.side_effect = discord.Forbidden(MagicMock(status=403), "Missing Permissions")
+        message.delete.side_effect = None
+        self.api.fetch_player_stats.return_value = self.rank_payload(9200)
+        with redirect_stdout(StringIO()):
+            await progress.refresh_changed_progress_panels(self.bot, self.db, self.api, check_rank=True)
+            await progress.refresh_changed_progress_panels(self.bot, self.db, self.api, check_rank=True)
+        self.assertEqual(message.delete.await_count, 2)
+        self.assertIsNone(await self.db.get_progress_panel(1))
+
+    async def test_new_split_or_season_override_redraws_live_charts(self):
+        channel, message = self.live_channel()
+        await self.db.save_progress_panel(1, 2, 3, 100, "previous split")
+        window = self.detect_season()
+        self.api.fetch_current_season = AsyncMock()
+        with patch.multiple(tasks, bot=self.bot, db=self.db, api=self.api):
+            await tasks.season_monitor.coro()
+        self.api.fetch_current_season.assert_awaited_once()
+        message.edit.assert_awaited_once()
+        self.assertEqual((await self.db.get_progress_panel(1))[3], window.key)
+        await progress.refresh_changed_progress_panels(self.bot, self.db, self.api)
+        message.edit.assert_awaited_once()
+
+        today = datetime.now(config.TIMEZONE_ET).date().isoformat()
+        await admin_commands.season.callback(self.i, today, "Ranked reset")
+        self.assertEqual(message.edit.await_count, 2)
+        self.assertIn("Ranked reset", (await self.db.get_progress_panel(1))[3])
+        await admin_commands.season.callback(self.i)
+        self.assertIsNone(await self.db.get_season(2))
+        self.assertIn("Using automatic season dates", reply_text(self.i.response.send_message))
+        self.assertIn("Season 31: Cipher · Split 2", reply_text(self.i.response.send_message))
+        self.assertEqual((await self.db.get_progress_panel(1))[3], window.key)
+        self.api.current_season = None
+        await admin_commands.season.callback(self.i)
+        self.assertIn("Already using automatic", reply_text(self.i.response.send_message))
+        self.assertIn("unavailable", reply_text(self.i.response.send_message))
+
 class TestMapReminderTask(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -542,6 +830,7 @@ class TestPreferenceAwareSteamTracking(unittest.IsolatedAsyncioTestCase):
         self.api.fetch_player_stats = AsyncMock(return_value={
             "global": {"name": "Ace", "rank": {"rankName": "Gold", "rankScore": 9100}}
         })
+        self.api.fetch_rank_badges = AsyncMock(return_value={})
         self.bot = MagicMock()
         self.feed = MagicMock()
         self.feed.send = AsyncMock()
@@ -557,6 +846,18 @@ class TestPreferenceAwareSteamTracking(unittest.IsolatedAsyncioTestCase):
         self.feed.send.assert_not_awaited()
         self.player.send.assert_not_awaited()
         self.assertEqual(len(await self.db.get_user_sessions(1)), 1)
+
+    async def test_steam_session_redraws_live_summary(self):
+        self.api.current_season = None
+        await self.db.save_progress_panel(1, 2, 3, 100, None)
+        self.bot.get_guild.return_value.get_member.return_value = SimpleNamespace(id=1, display_name="Ace")
+        panel_channel = self.bot.get_partial_messageable.return_value
+        message = panel_channel.get_partial_message.return_value
+        message.edit = AsyncMock()
+        await tasks.apex_play_monitor.coro()
+        self.bot.get_partial_messageable.assert_called_with(3, guild_id=2)
+        panel_channel.get_partial_message.assert_called_with(100)
+        message.edit.assert_awaited_once()
 
     async def test_cancelled_steam_session_stays_paused_until_game_exits(self):
         await self.db.set_steam_paused(1, True)

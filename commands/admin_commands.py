@@ -9,6 +9,7 @@ from datetime import date
 from config import ADMIN_ROLE, STEAM_API_KEY, TIMEZONE_ET
 from commands.ui import OwnedView
 from embeds import create_server_status_embed
+import progress
 import tasks
 
 
@@ -103,10 +104,32 @@ async def sessions_channel(interaction: discord.Interaction):
     )
 
 
-@app_commands.command(name="season", description="Set the start date and label used by /progress")
+@app_commands.command(name="season", description="Override the /progress season start date, or omit it to use automatic dates")
+@app_commands.describe(
+    start_date="ISO date such as 2026-03-15; leave empty to go back to automatic season dates",
+    label="Name shown on charts for a manual start date",
+)
 @app_commands.guild_only()
 @app_commands.checks.has_role(ADMIN_ROLE)
-async def season(interaction: discord.Interaction, start_date: str, label: str = "Current season"):
+async def season(interaction: discord.Interaction, start_date: str = None, label: str = "Current season"):
+    if start_date is None:
+        cleared = await db.clear_season(interaction.guild.id)
+        window = await progress.current_season_window(db, api, interaction.guild.id)
+        if window is None:
+            description = ("Season dates are unavailable right now, so `/progress` shows the last 90 days "
+                           "until they can be fetched.")
+        else:
+            ends = f" until {discord.utils.format_dt(window.end, 'D')}" if window.end else ""
+            description = (f"`/progress` charts **{window.label}** from "
+                           f"{discord.utils.format_dt(window.start, 'D')}{ends}.")
+        embed = discord.Embed(
+            title="📅 Using automatic season dates" if cleared else "📅 Already using automatic season dates",
+            description=description,
+            colour=discord.Colour.green() if window else discord.Colour.orange(),
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await progress.refresh_changed_progress_panels(bot, db, api, interaction.guild.id)
+        return
     try:
         parsed = date.fromisoformat(start_date)
     except ValueError:
@@ -122,10 +145,13 @@ async def season(interaction: discord.Interaction, start_date: str, label: str =
     await db.save_season(interaction.guild.id, parsed.isoformat(), clean_label)
     embed = discord.Embed(
         title="📅 Season updated",
-        description=f"`/progress` now charts **{clean_label}** from **{parsed.strftime('%b %d, %Y')}**.",
+        description=(f"`/progress` now charts **{clean_label}** from **{parsed.strftime('%b %d, %Y')}**. "
+                     "Automatic dates take over again when the next split or season starts, "
+                     "or run `/season` without a date to switch back now."),
         colour=discord.Colour.green(),
     )
     await interaction.response.send_message(embed=embed, ephemeral=True)
+    await progress.refresh_changed_progress_panels(bot, db, api, interaction.guild.id)
 
 
 HEALTHY_STATUSES = {"OK", "Configured", "Running", "Can send embeds"}
@@ -142,6 +168,8 @@ async def build_doctor_embed(interaction: discord.Interaction, note=None):
     data_age = (datetime.now() - last_success).total_seconds() if last_success is not None else None
     fresh = data_age is not None and 0 <= data_age < 15 * 60
     results.append(("Apex API data", "OK" if fresh else "Stale or unavailable; check the Apex API key and network"))
+    results.append(("Season dates", "OK" if getattr(api, "current_season", None) else
+                    "Unavailable; /progress uses a manual /season date or the last 90 days"))
     results.append(("Steam API", "Configured" if STEAM_API_KEY else "Not configured; Steam auto-tracking is unavailable"))
     for loop in tasks.CORE_LOOPS:
         results.append((loop.coro.__name__.replace("_", " ").title(), "Running" if loop.is_running() else "Not running"))

@@ -4,13 +4,21 @@ User-facing commands for the WayPoint Discord bot.
 import asyncio
 import discord
 from discord import app_commands
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from functools import partial
 from io import BytesIO
 from config import TIMEZONE_ET
 from analytics import observed_rp_points, summarize_observed_points
-from charts import create_rp_chart
 from commands.ui import OwnedView
+from progress import (
+    HIDDEN_HISTORY,
+    ProgressPanelView,
+    build_player_summary,
+    build_progress,
+    post_progress_panel,
+    refresh_progress_panel,
+    remove_progress_panel,
+)
 from embeds import (
     create_history_embed,
     create_leaderboard_embed,
@@ -39,6 +47,10 @@ api = None
 
 session_group = app_commands.Group(name="session", description="Check or cancel RP tracking sessions")
 map_reminder_group = app_commands.Group(name="mapreminder", description="Manage one-time ranked map reminders")
+LIVE_PANEL_DELETE_RETRY_NOTE = ("⚠️ I couldn't delete your live summary message yet. "
+                                "I'll keep retrying every minute, or use its 🗑️ Remove button.")
+LIVE_PANEL_HIDE_RETRY_NOTE = ("⚠️ I couldn't hide the RP history on your live summary yet. "
+                              "I'll keep retrying every minute, or use its 🗑️ Remove button.")
 
 
 async def setup(bot_instance, db_instance, api_instance):
@@ -64,8 +76,9 @@ async def setup(bot_instance, db_instance, api_instance):
     bot.tree.add_command(recap)
     bot.tree.add_command(session_group)
     bot.tree.add_command(map_reminder_group)
-    # Session buttons must keep working on messages sent before a restart.
+    # Session and live summary buttons must keep working on messages sent before a restart.
     bot.add_view(SessionControlsView())
+    bot.add_view(ProgressPanelView(bot, db))
 
     print("✅ User commands registered")
 
@@ -123,11 +136,13 @@ class ConfirmUnregisterView(OwnedView):
         deleted = await db.delete_user(interaction.user.id)
         embed = discord.Embed(
             title="✅ Registration removed" if deleted else "Already removed",
-            description="Your Apex link, Steam link, preferences, and map reminder were deleted." if deleted
+            description="Your Apex link, Steam link, preferences, map reminder, and live summary were deleted." if deleted
             else "You are no longer registered.",
             colour=discord.Colour.green() if deleted else discord.Colour.greyple(),
         )
         await interaction.response.edit_message(embed=embed, view=None)
+        if not await remove_progress_panel(bot, db, interaction.user.id):
+            await interaction.followup.send(LIVE_PANEL_DELETE_RETRY_NOTE, ephemeral=True)
 
     @discord.ui.button(label="Keep it", style=discord.ButtonStyle.secondary)
     async def keep(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -146,7 +161,7 @@ async def unregister_user(interaction: discord.Interaction):
     embed = discord.Embed(
         title="⚠️ Remove your registration?",
         description=(
-            "This deletes your Apex link, Steam link, preferences, and any pending map reminder. "
+            "This deletes your Apex link, Steam link, preferences, any pending map reminder, and your live summary. "
             "Previously recorded RP sessions stay in the bot's local database."
         ),
         colour=discord.Colour.orange(),
@@ -183,9 +198,9 @@ async def profile(interaction: discord.Interaction):
     view.interaction = interaction
 
 
-@app_commands.command(name="stats", description="Show auto-updating Apex stats (or check a friend's stats)")
+@app_commands.command(name="stats", description="Post your live player summary (or privately check a friend's)")
 async def stats(interaction: discord.Interaction, player: discord.Member = None):
-    """Display player statistics in an auto-updating embed, or check a friend's stats."""
+    """Post the caller's live rank and RP summary here, or show a friend's summary privately."""
     target_user = player or interaction.user
     checking_other = player is not None and player.id != interaction.user.id
 
@@ -199,45 +214,21 @@ async def stats(interaction: discord.Interaction, player: discord.Member = None)
         await interaction.response.send_message(msg, ephemeral=True)
         return
 
-    apex_uid = user[2] if len(user) > 2 else None
-    platform = user[3] if len(user) > 3 else None
-    stats_message_id = user[6] if len(user) > 6 else None
-
-    if checking_other:
-        await interaction.response.defer(ephemeral=True)
-    else:
-        await interaction.response.send_message("🔄 Updating your stats...", ephemeral=True, delete_after=2)
-
+    await interaction.response.defer(ephemeral=True, thinking=True)
     await api.fetch_all_data()
-    now_et = datetime.now(TIMEZONE_ET)
-    formatted_time = now_et.strftime("%m/%d/%Y %I:%M %p").lstrip("0")
-
-    try:
-        stats_embed = await create_player_stats_embed(platform, apex_uid, formatted_time, api)
-    except Exception as e:
-        await interaction.followup.send(f"❌ Failed to create stats embed: {e}", ephemeral=True)
-        return
-
+    guild_id = interaction.guild.id if interaction.guild else user[1]
     if checking_other:
-        await interaction.followup.send(embed=stats_embed, ephemeral=True)
+        summary = await build_player_summary(db, api, target_user, guild_id)
+        reply = {"embed": summary.embed, "ephemeral": True}
+        if summary.chart:
+            reply["file"] = summary.chart
+        await interaction.followup.send(**reply)
         return
 
-    stats_channel = interaction.channel
-    try:
-        if stats_message_id:
-            try:
-                stats_message = await stats_channel.fetch_message(stats_message_id)
-                await stats_message.edit(embed=stats_embed)
-            except discord.NotFound:
-                stats_message = await stats_channel.send(embed=stats_embed)
-        else:
-            stats_message = await stats_channel.send(embed=stats_embed)
-
-        await db.update_user_stats_message(target_user.id, stats_message.id, stats_channel.id)
-    except discord.Forbidden:
-        await interaction.followup.send("❌ Bot lacks permissions to send messages in this channel.", ephemeral=True)
-    except discord.HTTPException as e:
-        await interaction.followup.send(f"❌ Failed to send stats message: {e}", ephemeral=True)
+    note = await post_progress_panel(
+        bot, db, api, interaction.user, guild_id, interaction.channel, ProgressPanelView(bot, db)
+    )
+    await interaction.followup.send(note, ephemeral=True)
 
 
 @app_commands.command(name="lookup", description="Look up any Apex player's current ranked stats without registering")
@@ -480,6 +471,7 @@ async def toggle_tracking(interaction: discord.Interaction):
             ephemeral=True,
         )
         view.interaction = interaction
+        await refresh_progress_panel(bot, db, api, discord_id)
         return
 
     started_at = datetime.now(TIMEZONE_ET)
@@ -581,7 +573,8 @@ PREFERENCE_DETAILS = {
     "public_sessions": ("Public session posts", "Post your finished sessions in the server's session feed."),
     "session_dms": ("Session DMs", "DM you a summary when a Steam-tracked session ends."),
     "leaderboard_opt_in": ("Leaderboard", "Show you on `/leaderboard`."),
-    "share_history": ("Share history", "Let other players view your `/history` and `/progress`."),
+    "share_history": ("Share history", "Let other players view your `/history` and `/progress`, and show RP "
+                                       "history on your live `/stats` summary."),
     "map_reminders": ("Map reminders", "Allow ranked map reminders. Turning this off clears a pending reminder."),
 }
 
@@ -615,6 +608,8 @@ class PreferenceToggle(discord.ui.Button):
         await interaction.response.edit_message(
             embed=create_preferences_embed(interaction.user.display_name, settings), view=view
         )
+        if self.key == "share_history":
+            await sync_panel_privacy(interaction, settings)
 
 
 class PreferencesView(OwnedView):
@@ -667,9 +662,18 @@ async def preferences(
     changes = {key: value for key, value in requested.items() if value is not None}
     settings = await db.update_preferences(interaction.user.id, **changes) if changes else await db.get_preferences(interaction.user.id)
     await show_preferences(interaction, settings)
+    if share_history is not None:
+        await sync_panel_privacy(interaction, settings)
 
 
-PROGRESS_PERIOD_DAYS = {"30d": 30, "7d": 7}
+async def sync_panel_privacy(interaction, settings):
+    """Redraw the player's live summary so it shows or hides RP history right away."""
+    await refresh_progress_panel(bot, db, api, interaction.user.id)
+    panel = await db.get_progress_panel(interaction.user.id)
+    if not settings["share_history"] and panel is not None and panel[3] != HIDDEN_HISTORY:
+        await interaction.followup.send(LIVE_PANEL_HIDE_RETRY_NOTE, ephemeral=True)
+
+
 PROGRESS_PERIODS = ("season", "30d", "7d")
 
 
@@ -681,47 +685,8 @@ async def progress_access_error(viewer_id, target):
     return None
 
 
-async def build_progress(target, guild_id, period):
-    """Return (embed, chart file or None, season label or None) for a progress period."""
-    season = await db.get_season(guild_id) if guild_id is not None else None
-    now = datetime.now(TIMEZONE_ET)
-    notes = []
-    if period in PROGRESS_PERIOD_DAYS:
-        days = PROGRESS_PERIOD_DAYS[period]
-        since, title = now - timedelta(days=days), f"RP progress — last {days} days"
-    elif season:
-        start_date, label = season
-        since = datetime.combine(date.fromisoformat(start_date), datetime.min.time(), TIMEZONE_ET)
-        title = f"{label} RP progress"
-    else:
-        since, title = now - timedelta(days=90), "RP progress — last 90 days"
-        notes.append("No season is configured, so this shows the last 90 days. An admin can set one with `/season`.")
-
-    sessions = await db.get_user_sessions_since(target.id, since.isoformat())
-    points = observed_rp_points(sessions, since)
-    summary = summarize_observed_points(points)
-    embed = discord.Embed(title=f"📈 {target.display_name} — {title}", colour=discord.Colour.teal())
-    chart = None
-    if summary is None:
-        embed.colour = discord.Colour.greyple()
-        notes.insert(0, "No tracked RP sessions in this window yet. Use `/track` or link Steam with `/setsteam`.")
-    else:
-        embed.add_field(name="First observed", value=f"{summary['first_rp']:,} RP", inline=True)
-        embed.add_field(name="Latest observed", value=f"{summary['latest_rp']:,} RP", inline=True)
-        embed.add_field(name="Observed change", value=f"{summary['change']:+,} RP", inline=True)
-        embed.add_field(name="Observed peak", value=f"{summary['peak_rp']:,} RP", inline=True)
-        embed.add_field(name="Tracked since", value=summary["tracked_since"].strftime("%b %d, %Y"), inline=True)
-        embed.set_footer(text="Points are recorded session boundaries; gaps are not interpolated.")
-        if len(points) >= 2:
-            chart = discord.File(create_rp_chart(points, title), filename="rp-progress.png")
-            embed.set_image(url="attachment://rp-progress.png")
-    if notes:
-        embed.description = "\n".join(notes)
-    return embed, chart, season[1] if season else None
-
-
 class ProgressView(OwnedView):
-    """Period switcher for /progress charts."""
+    """Period switcher for /progress charts, plus posting your live summary."""
 
     def __init__(self, owner_id, target, guild_id, period, season_label):
         super().__init__(owner_id)
@@ -743,6 +708,11 @@ class ProgressView(OwnedView):
             )
             button.callback = partial(self.switch, period)
             self.add_item(button)
+        if self.guild_id is not None and self.target.id == self.owner_id:
+            button = discord.ui.Button(label="Post live summary here", emoji="📌",
+                                       style=discord.ButtonStyle.success, row=1)
+            button.callback = self.post_live_chart
+            self.add_item(button)
 
     async def switch(self, period, interaction: discord.Interaction):
         error = await progress_access_error(interaction.user.id, self.target)
@@ -750,10 +720,19 @@ class ProgressView(OwnedView):
             self.stop()
             await interaction.response.edit_message(content=error, embed=None, attachments=[], view=None)
             return
-        embed, chart, self.season_label = await build_progress(self.target, self.guild_id, period)
+        embed, chart, window = await build_progress(db, api, self.target, self.guild_id, period)
+        self.season_label = window.label if window else None
         self.period = period
         self.render()
         await interaction.response.edit_message(embed=embed, attachments=[chart] if chart else [], view=self)
+
+    async def post_live_chart(self, interaction: discord.Interaction):
+        # A deferred update keeps this panel as the original response, so on_timeout still disables its buttons.
+        await interaction.response.defer()
+        note = await post_progress_panel(
+            bot, db, api, interaction.user, self.guild_id, interaction.channel, ProgressPanelView(bot, db)
+        )
+        await interaction.followup.send(note, ephemeral=True)
 
 
 async def send_progress(interaction: discord.Interaction, target, period="season"):
@@ -762,8 +741,8 @@ async def send_progress(interaction: discord.Interaction, target, period="season
         await interaction.response.send_message(error, ephemeral=True)
         return
     guild_id = interaction.guild.id if interaction.guild else None
-    embed, chart, season_label = await build_progress(target, guild_id, period)
-    view = ProgressView(interaction.user.id, target, guild_id, period, season_label)
+    embed, chart, window = await build_progress(db, api, target, guild_id, period)
+    view = ProgressView(interaction.user.id, target, guild_id, period, window.label if window else None)
     reply = {"embed": embed, "view": view, "ephemeral": True}
     if chart:
         reply["file"] = chart
@@ -799,9 +778,9 @@ class RecapView(OwnedView):
     @discord.ui.button(label="Graph this week", emoji="📈", style=discord.ButtonStyle.primary)
     async def graph(self, interaction: discord.Interaction, button: discord.ui.Button):
         guild_id = interaction.guild.id if interaction.guild else None
-        embed, chart, season_label = await build_progress(interaction.user, guild_id, "7d")
+        embed, chart, window = await build_progress(db, api, interaction.user, guild_id, "7d")
         self.stop()
-        view = ProgressView(interaction.user.id, interaction.user, guild_id, "7d", season_label)
+        view = ProgressView(interaction.user.id, interaction.user, guild_id, "7d", window.label if window else None)
         view.interaction = interaction
         await interaction.response.edit_message(embed=embed, attachments=[chart] if chart else [], view=view)
 

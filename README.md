@@ -41,7 +41,7 @@ Built with Python 3.11+ and Discord.py, WayPoint uses an SQLite database to stor
 - **Comprehensive Stats Display**: View detailed ranked statistics including current rank, division, and RP
 - **Dynamic Rank Colors**: Embeds automatically color-code based on rank tier (Predator gold, Master purple, Diamond blue, etc.)
 - **Predator Cap Tracking**: Real-time display of RP required to reach Predator rank for each platform
-- **Auto-Updating Embeds**: Stats embeds refresh every 1 minute with latest data
+- **Live Player Summary**: `/stats` posts one public summary per player with their rank badge and a split chart that marks each rank tier. It updates when their RP changes
 - **Platform Support**: Full support for PC, Xbox (X1), and PlayStation (PS4) platforms
 
 ### 🗺️ Live Map & Mode Information
@@ -95,15 +95,17 @@ Built with Python 3.11+ and Discord.py, WayPoint uses an SQLite database to stor
   - `/maprotation`: Current and upcoming map rotations
   - `/servers`: Real-time server status across all regions
   - `/bridge`: Player statistics and profile data
+- **Jumpmaster season API**: Current season and ranked split dates for `/progress`
 - **Rate Limiting**: Careful management of API calls with periodic caching
 
 #### 3. **Periodic Task System**
-- **Stats Updater**: Runs every 1 minute to refresh all registered player stat embeds
+- **Stats Updater**: Runs every 1 minute and redraws a live summary only when that player's rank or RP has changed
 - **Server Status Updater**: Runs every 5 minutes to update server status messages
+- **Season Monitor**: Runs every 30 minutes to refresh season dates and redraw live summaries when a split changes
 - **Background Execution**: Uses asyncio task loops for non-blocking updates
 
 #### 4. **Embed Generation**
-- **Player Stats Embeds**: Dynamic embeds with rank colors, thumbnails, and comprehensive data
+- **Player Summary Embeds**: Rank color and badge, RP to the next rank, split progress, and an RP chart with rank-tier bands and badges
 - **Server Status Embeds**: Organized display of server health across regions and platforms
 - **Timestamp Management**: All embeds include Eastern Time (ET) timestamps
 
@@ -121,12 +123,14 @@ Registers your Apex Legends account with the bot.
 - **Example**: `/register JohnDoe123 PC`
 - **Database Action**: Stores Discord ID, Apex UID, and platform preference
 
-#### `/stats`
-Displays or updates your personal stats embed.
+#### `/stats [player]`
+Posts your live player summary in the current channel.
 - **Requirements**: Must be registered first
-- **Behavior**: Creates a new embed or updates existing one in the current channel
-- **Updates**: Automatically refreshes every 1 minute
-- **Data Shown**: Rank, RP, RP to Predator, map rotation, LTM info, server status
+- **Behavior**: Each player has one live summary. Running `/stats` again moves it to the current channel. `/stats player:@friend` shows that friend's summary privately to you.
+- **Updates**: Checked every minute and redrawn only when your rank or RP changes. The chart also redraws after each tracked session and when a new split starts.
+- **Data Shown**: Rank badge, rank and division, RP, RP to the next rank (or to Predator), and, if **Share history** is on, this split's start → current RP, peak, sessions and time played, average RP/hour, and a chart with rank-tier bands and badges
+- **Privacy**: With **Share history** off, the summary shows only your current rank. Turning the setting off or on redraws the summary right away.
+- **Upgrading**: Messages from the old auto-updating `/stats` are taken over as your live summary automatically.
 
 #### `/track`
 Toggles manual RP tracking for an RP session.
@@ -148,11 +152,11 @@ Sets up automatic server status updates in a channel.
 
 `/register_server_id` was removed because server registration is handled automatically when the bot joins a server.
 
-#### `/season start_date label`
-Sets this Discord server's season or split start date for `/progress`. Use an ISO date (for example `2026-03-15`); if no season is configured, `/progress` shows the last 90 days.
+#### `/season [start_date] [label]`
+`/progress` detects the current season and ranked split automatically from the community [Jumpmaster season API](https://api.jumpmaster.xyz/seasons/Current) (for example **Season 31: Cipher · Split 2**), so most servers never need this command. Use it only if the detected dates are wrong or unavailable: give an ISO date (for example `2026-03-15`) and an optional label. A manual date stays in effect until the next split or season starts, and then automatic dates take over again. Run `/season` without a date to go back to automatic dates immediately. If neither is available, `/progress` shows the last 90 days.
 
 #### `/doctor`
-Runs private database-integrity, Apex-data-freshness, background-task, channel-permission, and local-backup checks. Requires the `Admin` role. Each check is marked ✅ or ⚠️, and the panel has **Re-run checks**, **Back up now**, and **Verify latest backup** buttons that update the results in place.
+Runs private database-integrity, Apex-data-freshness, season-date, background-task, channel-permission, and local-backup checks. Requires the `Admin` role. Each check is marked ✅ or ⚠️, and the panel has **Re-run checks**, **Back up now**, and **Verify latest backup** buttons that update the results in place.
 
 #### `/backup_database` and `/backup_check`
 Creates a consistent SQLite copy in a local `backups/` directory, then tests the newest copy by restoring it in memory and checking its integrity and required tables. Backups are never sent to Discord. Protect or copy this host directory using your own backup strategy.
@@ -161,7 +165,8 @@ To restore after a failure, stop WayPoint first, keep a copy of the damaged data
 
 ### RP Quality of Life
 
-- **`/progress [player]`**: privately graphs observed session-boundary RP for the configured season. Admins set the date with `/season`. Without a configured season it uses the last 90 days; a single observation is shown as a summary instead of a misleading line. Gaps are not interpolated, and overlapping session gains are not added together. Buttons switch the chart between the season (or last 90 days), 30 days, and 7 days.
+- **`/progress [player]`**: privately graphs observed session-boundary RP for the current ranked split, with its end date. Split dates are detected automatically (see `/season`); when they are unavailable it uses the last 90 days. A single observation is shown as a summary instead of a misleading line. Gaps are not interpolated, and overlapping session gains are not added together. Buttons switch the chart between the split (or last 90 days), 30 days, and 7 days.
+- **Live summary**: `/stats`, or **📌 Post live summary here** on your own `/progress`, posts your public player summary (rank badge, RP, split progress, and chart) in the current channel. The bot edits that message instead of posting new ones. Each player has one live summary, and posting again moves it. Its **🗑️ Remove** button works only for that player. Turning off **Share history** hides the RP history and chart, and running `/unregister` deletes the summary. Live summaries can't be posted in threads. The bot needs Send Messages, Embed Links, and Attach Files in that channel. If it loses access or those permissions, it removes or stops tracking that summary; run `/stats` again to post a new one.
 - **`/recap`**: privately summarizes your observed RP change and recorded sessions from the last seven days. **Graph this week** turns the recap into a 7-day chart.
 - **`/session status`** and **`/session cancel`**: check manual/Steam tracking or cancel active timers without recording a completed session. Cancelling an active Steam session pauses tracking until Apex closes. The status panel has **Start / Stop**, **Discard** (asks for confirmation), and **Refresh** buttons.
 - **`/preferences`**: privately shows one toggle button per setting; tap a button to turn it on or off. The command options still work for setting values directly. It lets you view or update public session-feed posts, completed-session DMs, leaderboard visibility, history sharing, and map reminders. Existing behavior is preserved by default. Opting out of leaderboard visibility also excludes you from the public leaderboard.
@@ -189,14 +194,14 @@ apex_uid TEXT                            -- Apex Legends unique identifier
 platform TEXT                            -- Player platform (PC/X1/PS4)
 current_RP INTEGER                       -- RP at session start
 time_registered TIMESTAMP                -- Session start timestamp
-stats_message_id INTEGER                 -- Message ID of stats embed
-stats_channel_id INTEGER                 -- Channel ID of stats embed
+stats_message_id INTEGER                 -- Legacy /stats message (moved into live summaries on startup)
+stats_channel_id INTEGER                 -- Legacy /stats channel
 steam_paused INTEGER                     -- Do not restart Steam tracking until Apex closes
 ```
 
 **Migration Support**: Database automatically adds missing columns on startup for backward compatibility.
 
-Additional local tables store player preferences, per-server season start dates, and pending map reminders. RP session data remains on the host. Backups are written locally with restrictive file permissions and are ignored by Git.
+Additional local tables store player preferences, optional per-server `/season` overrides, live summary message locations (with the last rank shown), and pending map reminders. RP session data remains on the host. Backups are written locally with restrictive file permissions and are ignored by Git.
 
 ---
 
@@ -227,7 +232,16 @@ Additional local tables store player preferences, per-server season start dates,
    - Rank, RP, and profile information
    - Called dynamically per-user as needed
 
-**Authentication**: All endpoints require API key passed via `auth` parameter.
+5. **Rank badges** (`/assets/ranks/*.png`)
+   - Public tier badge images drawn on progress charts
+   - Downloaded once and kept in memory. If a download fails, it is retried after 30 minutes, and the tier name is drawn instead until then
+
+**Authentication**: The data endpoints require the API key in the `auth` parameter. Badge images are public and are requested without it.
+
+### Jumpmaster Season API
+**URL**: `https://api.jumpmaster.xyz/seasons/Current`
+
+A free community API that returns the current season's name and its start, split, and end times. No key is needed, and only this public URL is requested. WayPoint checks it every 30 minutes and keeps the last good result if a request fails. These dates are community-maintained, so admins can override them with `/season`.
 
 ---
 
@@ -298,14 +312,15 @@ WayPoint can be hosted using several methods:
 
 ### Stats Update Loop
 ```python
+@tasks.loop(minutes=1)
 async def update_stats_periodically():
-    while True:
-        await update_stats_message()
-        await asyncio.sleep(60 * 1)  # Every 1 minute
+    await api.fetch_all_data()
+    await progress.adopt_legacy_stats_panels(bot, db)
+    await progress.refresh_changed_progress_panels(bot, db, api, check_rank=True)
 ```
-- Updates all registered player stat embeds
-- Fetches fresh API data before each update cycle
-- Handles missing messages/channels gracefully
+- Checks each live summary's current rank and redraws only those whose rank or RP changed (or whose split or sharing choice changed)
+- Takes over messages from the old `/stats` as live summaries
+- Skips a summary that fails and continues with the rest. A deleted message stops being tracked
 
 ### Server Status Update Loop
 ```python
@@ -321,6 +336,8 @@ async def update_server_stats_periodically():
 Both tasks start automatically when the bot comes online.
 
 The map reminder monitor also checks the cached ranked rotation once per minute. A pending reminder is removed only after its notification is delivered (or the player disables reminders). Weekly recaps are on demand and do not send scheduled DMs.
+
+The season monitor refreshes season dates every 30 minutes and redraws live summaries whose split has changed. Live summaries are also redrawn right after each tracked session ends.
 
 Gateway reconnects do not re-register slash commands or start duplicate loops. On shutdown the bot waits for its jobs to stop before closing the HTTP session. A Steam lookup failure or an unavailable final RP reading leaves an active automatic session open for the next poll.
 
@@ -406,6 +423,7 @@ This project is licensed under the MIT License. See the `LICENSE` file for full 
 ## 🙏 Acknowledgments
 
 - **Mozambique Here API** for providing comprehensive Apex Legends data
+- **Jumpmaster API** for community-maintained season and split dates
 - **Discord.py** community for excellent documentation and support
 - Apex Legends players for feature requests and testing
 

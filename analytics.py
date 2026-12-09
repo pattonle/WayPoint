@@ -27,3 +27,28 @@ def summarize_observed_points(points):
         "tracked_since": points[0][0],
         "peak_rp": max(rp for _, rp in points),
     }
+
+
+def summarize_play_time(sessions, since):
+    """Count play sessions that started since `since`, merging overlaps so time and RP are not double counted."""
+    intervals = []
+    for start_rp, end_rp, _, started_at, ended_at, _ in sessions:
+        start = parse_timestamp(started_at, since.tzinfo)
+        end = parse_timestamp(ended_at, since.tzinfo)
+        if start is not None and end is not None and start >= since and end >= start:
+            intervals.append((start, end, int(start_rp), int(end_rp)))
+    if not intervals:
+        return None
+    groups = []
+    for start, end, start_rp, end_rp in sorted(intervals):
+        if groups and start <= groups[-1][1]:
+            group = groups[-1]
+            if end >= group[1]:
+                group[1], group[3] = end, end_rp
+        else:
+            groups.append([start, end, start_rp, end_rp])
+    return {
+        "sessions": len(groups),
+        "seconds": sum((end - start).total_seconds() for start, end, _, _ in groups),
+        "rp_change": sum(end_rp - start_rp for _, _, start_rp, end_rp in groups),
+    }

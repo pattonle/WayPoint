@@ -24,16 +24,6 @@ class TestBackgroundUpdates(unittest.IsolatedAsyncioTestCase):
             discord.Forbidden(MagicMock(status=403), "inaccessible"), self.message,
         ]
 
-    async def test_stats_reaches_next_player_after_inaccessible_messages(self):
-        self.configure_channels()
-        self.db.get_all_users.return_value = [
-            (i, 1, str(i), "PC", 0, None, msg, ch)
-            for i, (msg, ch) in enumerate([(None, None), (21, 99), (22, 10), (23, 10), (24, 10)])
-        ]
-        await tasks.update_stats_periodically()
-        self.api.fetch_player_stats.assert_awaited_once_with("4", "PC")
-        self.assertIn("Ace", self.message.edit.await_args.kwargs["embed"].description)
-
     async def test_status_reaches_next_server_after_inaccessible_messages(self):
         self.configure_channels()
         self.db.get_all_servers.return_value = [(1,), (2, 99, 21), (3, 10, 22), (4, 10, 23), (5, 10, 24)]

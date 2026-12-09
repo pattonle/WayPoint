@@ -3,7 +3,7 @@ Database operations using aiosqlite for the WayPoint Discord bot.
 """
 import os
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import aiosqlite
@@ -88,7 +88,18 @@ class Database:
                 CREATE TABLE IF NOT EXISTS seasons (
                     discord_server_id INTEGER PRIMARY KEY,
                     start_date TEXT NOT NULL,
-                    label TEXT NOT NULL
+                    label TEXT NOT NULL,
+                    updated_at TEXT
+                )
+            ''')
+            await db.execute('''
+                CREATE TABLE IF NOT EXISTS progress_panels (
+                    discord_id INTEGER PRIMARY KEY,
+                    discord_server_id INTEGER NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    window_key TEXT,
+                    rank_key TEXT
                 )
             ''')
             await db.execute('''
@@ -139,7 +150,21 @@ class Database:
             if 'sessions_channel_id' not in server_cols:
                 server_migrations.append("ALTER TABLE servers ADD COLUMN sessions_channel_id INTEGER")
 
-            for migration in user_migrations + server_migrations:
+            async with db.execute("PRAGMA table_info(seasons)") as cursor:
+                season_cols = [row[1] for row in await cursor.fetchall()]
+
+            season_migrations = []
+            if 'updated_at' not in season_cols:
+                season_migrations.append("ALTER TABLE seasons ADD COLUMN updated_at TEXT")
+
+            async with db.execute("PRAGMA table_info(progress_panels)") as cursor:
+                panel_cols = [row[1] for row in await cursor.fetchall()]
+
+            panel_migrations = []
+            if 'rank_key' not in panel_cols:
+                panel_migrations.append("ALTER TABLE progress_panels ADD COLUMN rank_key TEXT")
+
+            for migration in user_migrations + server_migrations + season_migrations + panel_migrations:
                 await db.execute(migration)
                 print(f"⚙️ Migrated: {migration}")
 
@@ -190,21 +215,83 @@ class Database:
         return await self.get_preferences(discord_id)
 
     async def save_season(self, discord_server_id, start_date, label):
+        updated_at = datetime.now(timezone.utc).isoformat()
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute(
-                "INSERT INTO seasons (discord_server_id, start_date, label) VALUES (?, ?, ?) "
-                "ON CONFLICT(discord_server_id) DO UPDATE SET start_date=excluded.start_date, label=excluded.label",
-                (discord_server_id, start_date, label),
+                "INSERT INTO seasons (discord_server_id, start_date, label, updated_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(discord_server_id) DO UPDATE SET start_date=excluded.start_date, "
+                "label=excluded.label, updated_at=excluded.updated_at",
+                (discord_server_id, start_date, label, updated_at),
             )
             await db.commit()
 
     async def get_season(self, discord_server_id):
+        """Return (start_date, label, updated_at) for a server's /season override, or None."""
         async with aiosqlite.connect(self.db_path) as db:
             async with db.execute(
-                "SELECT start_date, label FROM seasons WHERE discord_server_id = ?",
+                "SELECT start_date, label, updated_at FROM seasons WHERE discord_server_id = ?",
                 (discord_server_id,),
             ) as cursor:
                 return await cursor.fetchone()
+
+    async def clear_season(self, discord_server_id):
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute("DELETE FROM seasons WHERE discord_server_id = ?", (discord_server_id,))
+            await db.commit()
+            return cursor.rowcount > 0
+
+    async def save_progress_panel(self, discord_id, discord_server_id, channel_id, message_id, window_key,
+                                  rank_key=None):
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "INSERT INTO progress_panels (discord_id, discord_server_id, channel_id, message_id, window_key, rank_key) "
+                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(discord_id) DO UPDATE SET "
+                "discord_server_id=excluded.discord_server_id, channel_id=excluded.channel_id, "
+                "message_id=excluded.message_id, window_key=excluded.window_key, rank_key=excluded.rank_key",
+                (discord_id, discord_server_id, channel_id, message_id, window_key, rank_key),
+            )
+            await db.commit()
+
+    async def get_progress_panel(self, discord_id):
+        """Return (discord_server_id, channel_id, message_id, window_key, rank_key) for a player's live panel, or None."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "SELECT discord_server_id, channel_id, message_id, window_key, rank_key "
+                "FROM progress_panels WHERE discord_id = ?",
+                (discord_id,),
+            ) as cursor:
+                return await cursor.fetchone()
+
+    async def get_progress_panels(self, discord_server_id=None):
+        query = ("SELECT discord_id, discord_server_id, channel_id, message_id, window_key, rank_key "
+                 "FROM progress_panels")
+        params = ()
+        if discord_server_id is not None:
+            query += " WHERE discord_server_id = ?"
+            params = (discord_server_id,)
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(query, params) as cursor:
+                return await cursor.fetchall()
+
+    async def set_progress_panel_state(self, discord_id, message_id, window_key, rank_key):
+        """Record what a live panel currently shows, if it is still that message."""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "UPDATE progress_panels SET window_key = ?, rank_key = ? WHERE discord_id = ? AND message_id = ?",
+                (window_key, rank_key, discord_id, message_id),
+            )
+            await db.commit()
+
+    async def delete_progress_panel(self, discord_id, message_id=None):
+        """Forget a player's live chart; with message_id, only if it is still that message."""
+        query, params = "DELETE FROM progress_panels WHERE discord_id = ?", [discord_id]
+        if message_id is not None:
+            query += " AND message_id = ?"
+            params.append(message_id)
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(query, params)
+            await db.commit()
+            return cursor.rowcount > 0
 
     async def get_user_sessions_since(self, discord_id, start_time, end_time=None):
         query = """

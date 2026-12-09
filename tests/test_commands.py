@@ -47,6 +47,10 @@ class TestCommands(unittest.IsolatedAsyncioTestCase):
                 any(view.__class__.__name__ == "SessionControlsView" for view in bot.persistent_views),
                 "session buttons must survive restarts",
             )
+            self.assertTrue(
+                any(view.__class__.__name__ == "ProgressPanelView" for view in bot.persistent_views),
+                "live summary buttons must survive restarts",
+            )
 
             for cmd_name in ("register", "lookup"):
                 platform_param = next(p for p in cmds[cmd_name].parameters if p.name == "platform")

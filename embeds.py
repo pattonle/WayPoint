@@ -6,7 +6,7 @@ from config import RANK_THRESHOLDS, TIMEZONE_ET
 from utils import format_duration_short, parse_timestamp
 
 
-def _get_rank_color(rank_name: str) -> discord.Colour:
+def get_rank_color(rank_name: str) -> discord.Colour:
     """Map an Apex rank tier name to a Discord embed color."""
     rank_lower = (rank_name or "").lower()
     if "predator" in rank_lower:
@@ -26,7 +26,7 @@ def _get_rank_color(rank_name: str) -> discord.Colour:
     return discord.Colour.default()
 
 
-def _get_next_rank_info(rank_score: int, predcap_value: int) -> tuple[int, str]:
+def get_next_rank_info(rank_score: int, predcap_value: int) -> tuple[int, str]:
     """Return (rp_until_next_rank, next_rank_name) for a given RP score."""
     if rank_score >= 16000:
         rp_until_pred = max(0, predcap_value - rank_score) if predcap_value else 0
@@ -68,9 +68,9 @@ async def create_player_stats_embed(platform, apex_uid, formatted_time, api, pla
 
     predcap_value = api.get_predcap_value(platform)
     rp_until_pred = max(0, predcap_value - rank_score) if predcap_value else 0
-    rp_until_next_rank, next_rank_name = _get_next_rank_info(rank_score, predcap_value)
+    rp_until_next_rank, next_rank_name = get_next_rank_info(rank_score, predcap_value)
 
-    colour = _get_rank_color(rank_name)
+    colour = get_rank_color(rank_name)
     player_name = global_data.get('name', 'Unknown')
     player_uid = global_data.get('uid', apex_uid or 'Unknown')
 

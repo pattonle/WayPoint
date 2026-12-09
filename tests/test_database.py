@@ -61,9 +61,17 @@ class TestDatabase(unittest.IsolatedAsyncioTestCase):
                 INSERT INTO users VALUES (1, 2, 'uid', '2025-01-01');
                 CREATE TABLE servers (discord_server_id INTEGER PRIMARY KEY,
                                       apex_server_channel_id INTEGER, apex_server_message_id INTEGER);
+                CREATE TABLE seasons (discord_server_id INTEGER PRIMARY KEY, start_date TEXT NOT NULL,
+                                      label TEXT NOT NULL);
+                INSERT INTO seasons VALUES (2, '2025-01-01', 'Old season');
+                CREATE TABLE progress_panels (discord_id INTEGER PRIMARY KEY, discord_server_id INTEGER NOT NULL,
+                                              channel_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+                                              window_key TEXT);
+                INSERT INTO progress_panels VALUES (1, 2, 3, 4, 'split');
             """)
         await legacy.init()
         await legacy.init()
+        self.assertEqual(await legacy.get_season(2), ("2025-01-01", "Old season", None))
         await legacy.save_user(1, 2, "uid", "PC")
         await legacy.update_user_stats_message(1, 3, 4)
         expected = (1, 2, "uid", "PC", None, "2025-01-01", 3, 4, None, None, None, 0, 0)
@@ -72,6 +80,7 @@ class TestDatabase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await legacy.get_server_users(2), [expected])
         await legacy.save_server_config(2, sessions_channel_id=5)
         self.assertEqual(await legacy.get_all_servers(), [(2, None, None, 5)])
+        self.assertEqual(await legacy.get_progress_panel(1), (2, 3, 4, "split", None))
 
 
 if __name__ == "__main__":

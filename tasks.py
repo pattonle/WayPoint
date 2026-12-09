@@ -6,8 +6,8 @@ import discord
 from discord.ext import tasks
 from datetime import datetime, time
 from config import OWNER_DISCORD_ID, TIMEZONE_ET
+import progress
 from embeds import (
-    create_player_stats_embed,
     create_server_status_embed,
     create_session_summary_embed,
 )
@@ -82,48 +82,12 @@ async def thermal_throttle_alert_error_handler(error):
 
 @tasks.loop(minutes=1)
 async def update_stats_periodically():
-    """Update player stats embeds every minute."""
+    """Keep live player summaries current, redrawing any whose rank, split, or sharing choice changed."""
     try:
+        # Refreshes the Predator cap used for "RP to Predator".
         await api.fetch_all_data()
-        users = await db.get_all_users()
-
-        for user in users:
-            discord_id = user[0]
-            apex_uid = user[2] if len(user) > 2 else None
-            platform = user[3] if len(user) > 3 else None
-            stats_message_id = user[6] if len(user) > 6 else None
-            stats_channel_id = user[7] if len(user) > 7 else None
-
-            if not stats_message_id or not stats_channel_id:
-                continue
-
-            channel = bot.get_channel(stats_channel_id)
-            if channel is None:
-                print(f"❌ Could not find channel ID {stats_channel_id} for user {discord_id}")
-                continue
-
-            try:
-                message = await channel.fetch_message(stats_message_id)
-            except discord.HTTPException as e:
-                print(f"❌ Could not fetch stats message {stats_message_id} for user {discord_id}: {e}")
-                continue
-
-            now_et = datetime.now(TIMEZONE_ET)
-            formatted_time = now_et.strftime("%m/%d/%Y %I:%M %p").lstrip("0")
-
-            try:
-                updated_embed = await create_player_stats_embed(platform, apex_uid, formatted_time, api)
-            except Exception as e:
-                print(f"❌ Failed to create stats embed for user {discord_id}: {e}")
-                continue
-
-            try:
-                await message.edit(embed=updated_embed)
-            except discord.Forbidden:
-                print(f"❌ Bot lacks permissions to edit message ID {stats_message_id} in channel ID {stats_channel_id} for user {discord_id}")
-            except discord.HTTPException as e:
-                print(f"❌ Failed to edit stats message for user {discord_id}: {e}")
-
+        await progress.adopt_legacy_stats_panels(bot, db)
+        await progress.refresh_changed_progress_panels(bot, db, api, check_rank=True)
     except Exception as e:
         print(f"❌ Error in update_stats_periodically: {e}")
 
@@ -311,6 +275,11 @@ async def apex_play_monitor():
                     except Exception as e:
                         print(f"❌ Failed to send DM to {discord_id}: {e}")
 
+                try:
+                    await progress.refresh_progress_panel(bot, db, api, discord_id)
+                except Exception as e:
+                    print(f"❌ Failed to refresh live summary for {discord_id}: {e}")
+
     except Exception as e:
         print(f"❌ Error in apex_play_monitor: {e}")
 
@@ -379,7 +348,33 @@ async def map_reminder_monitor_error_handler(error):
     print(f"❌ Map reminder task error: {error}")
 
 
-CORE_LOOPS = (update_stats_periodically, update_server_stats_periodically, apex_play_monitor, map_reminder_monitor)
+@tasks.loop(minutes=30)
+async def season_monitor():
+    """Keep season dates current and redraw live summaries when a new split or season starts."""
+    try:
+        await api.fetch_current_season()
+        await progress.refresh_changed_progress_panels(bot, db, api)
+    except Exception as e:
+        print(f"❌ Error in season_monitor: {e}")
+
+
+@season_monitor.before_loop
+async def before_season_monitor():
+    await bot.wait_until_ready()
+
+
+@season_monitor.error
+async def season_monitor_error_handler(error):
+    print(f"❌ Season monitor task error: {error}")
+
+
+CORE_LOOPS = (
+    update_stats_periodically,
+    update_server_stats_periodically,
+    apex_play_monitor,
+    map_reminder_monitor,
+    season_monitor,
+)
 OWNER_LOOPS = (thermal_throttle_alert, thermal_throttle_check)
 
 

@@ -6,7 +6,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 
-from api import API
+from api import API, BADGE_RETRY_DELAY, MAX_BADGE_BYTES
+from config import RANK_BADGE_FILES, RANK_BADGE_URL, SEASON_API_URL
 
 
 def response(payload, status_error=None):
@@ -15,6 +16,17 @@ def response(payload, status_error=None):
     resp.json = AsyncMock(return_value=payload)
     if isinstance(payload, Exception):
         resp.json.side_effect = payload
+    context = MagicMock()
+    context.__aenter__.return_value = resp
+    return context
+
+
+def badge_response(body=b"\x89PNG badge", content_type="image/png"):
+    resp = MagicMock(content_type=content_type)
+
+    async def chunks(size):
+        yield body
+    resp.content.iter_chunked = chunks
     context = MagicMock()
     context.__aenter__.return_value = resp
     return context
@@ -48,6 +60,42 @@ class TestHTTP(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.api.ltm_data, maps["ltm"])
         self.assertEqual(self.api.matchmaking_server_data, servers["EA_novafusion"])
         self.assertEqual(self.api.get_predcap_value("PC"), 21000)
+
+    async def test_season_dates_refresh_keeps_last_good_copy(self):
+        payload = {"info": {"ID": 31, "Name": "Cipher"}, "dates": {"Start": 1793728800, "End": 1802196000}}
+        self.session.get.side_effect = [response(payload), response({"Error": "down"}), response({"info": {}})]
+        season = await self.api.fetch_current_season()
+        self.assertEqual(season.title, "Season 31: Cipher")
+        self.assertEqual(self.session.get.call_args.args[0], SEASON_API_URL)
+        with redirect_stdout(io.StringIO()):
+            self.assertIs(await self.api.fetch_current_season(), season)
+            self.assertIs(await self.api.fetch_current_season(), season)
+        self.assertIs(self.api.current_season, season)
+
+    async def test_rank_badges_are_validated_cached_and_retried_after_cooldown(self):
+        def first_attempt(url):
+            if url.endswith("/master.png"):
+                raise aiohttp.ClientError("unavailable")
+            if url.endswith("/gold4.png"):
+                return badge_response(content_type="text/html")
+            if url.endswith("/diamond4.png"):
+                return badge_response(b"x" * (MAX_BADGE_BYTES + 1))
+            return badge_response()
+        self.session.get.side_effect = first_attempt
+        badges = await self.api.fetch_rank_badges()
+        self.assertEqual(set(badges), set(RANK_BADGE_FILES) - {"Gold", "Diamond", "Master"})
+        self.assertEqual(badges["Platinum"], b"\x89PNG badge")
+        self.session.get.assert_any_call(RANK_BADGE_URL.format("platinum4"))
+        self.assertEqual(self.session.get.call_count, len(RANK_BADGE_FILES))
+        self.assertIs(await self.api.fetch_rank_badges(), badges)
+        self.assertEqual(self.session.get.call_count, len(RANK_BADGE_FILES))
+
+        self.session.get.side_effect = lambda url: badge_response()
+        self.api._badge_retry_at -= BADGE_RETRY_DELAY
+        await self.api.fetch_rank_badges()
+        await self.api.fetch_rank_badges()
+        self.assertEqual(set(badges), set(RANK_BADGE_FILES))
+        self.assertEqual(self.session.get.call_count, len(RANK_BADGE_FILES) + 3)
 
     async def test_transport_failures_do_not_disclose_authenticated_urls(self):
         url = "https://example.invalid/?auth=test-credential"
