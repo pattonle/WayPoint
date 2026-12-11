@@ -33,14 +33,18 @@ class TestCommands(unittest.IsolatedAsyncioTestCase):
                 "preferences",
                 "progress",
                 "recap",
+                "export_history",
                 "apex_status",
                 "sessions_channel",
                 "season",
                 "doctor",
+                "pi-temp",
+                "pi-monitor",
                 "backup_database",
                 "backup_check",
                 "session",
                 "mapreminder",
+                "goal",
             }
             self.assertEqual(set(cmds.keys()), expected)
             self.assertTrue(
@@ -57,9 +61,11 @@ class TestCommands(unittest.IsolatedAsyncioTestCase):
                 choice_values = [c.value for c in platform_param.choices]
                 self.assertEqual(choice_values, ["PC", "X1", "PS4"])
 
-            for guild_cmd in ("register", "leaderboard", "track", "progress", "apex_status", "sessions_channel", "season"):
+            for guild_cmd in ("register", "leaderboard", "track", "progress", "apex_status", "sessions_channel",
+                              "season", "pi-temp", "pi-monitor"):
                 self.assertTrue(cmds[guild_cmd].guild_only, f"{guild_cmd} must be guild_only")
         finally:
+            await bot.close()
             await api.close()
 
 

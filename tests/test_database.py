@@ -51,6 +51,30 @@ class TestDatabase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sessions[0][5], "manual")
         self.assertEqual(totals, (2, 190, 240, -50))
 
+    async def test_rank_goal_crud_and_user_removal(self):
+        await self.db.save_user(1001, 111, "uid_1", "PC", 9000)
+        goal = ("Diamond", 12000, 9000, "2026-02-01T23:59:59-05:00", "2026-01-01T10:00:00-05:00")
+        await self.db.save_rank_goal(1001, *goal)
+        self.assertEqual(await self.db.get_rank_goal(1001), goal)
+        replacement = ("Master", 16000, 12000, "2026-03-01T23:59:59-05:00", "2026-02-01T10:00:00-05:00")
+        await self.db.save_rank_goal(1001, *replacement)
+        self.assertEqual(await self.db.get_rank_goal(1001), replacement)
+        self.assertTrue(await self.db.delete_rank_goal(1001))
+        self.assertIsNone(await self.db.get_rank_goal(1001))
+        await self.db.save_rank_goal(1001, *goal)
+        self.assertTrue(await self.db.delete_user(1001))
+        self.assertIsNone(await self.db.get_rank_goal(1001))
+
+    async def test_all_user_sessions_are_chronological_and_isolated(self):
+        await self.db.save_user(1001, 111, "uid_1", "PC", 9000)
+        start = datetime(2026, 1, 1, 10, tzinfo=config.TIMEZONE_ET)
+        await self.db.record_session(1001, 111, 9100, 9200, start + timedelta(days=1), start + timedelta(days=1, hours=1))
+        await self.db.record_session(1001, 111, 9000, 9100, start, start + timedelta(hours=1))
+        await self.db.record_session(1002, 111, 5000, 5100, start, start + timedelta(hours=1))
+        sessions = await self.db.get_all_user_sessions(1001)
+        self.assertEqual([row[0] for row in sessions], [9000, 9100])
+        self.assertEqual(len(sessions), 2)
+
     async def test_migrated_rows_keep_the_same_layout_as_new_users(self):
         # Older installations had the timestamp before the later platform/RP columns.
         legacy = Database(os.path.join(self._tmpdir.name, "legacy.db"))

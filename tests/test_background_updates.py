@@ -1,5 +1,4 @@
 import unittest
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
@@ -30,17 +29,6 @@ class TestBackgroundUpdates(unittest.IsolatedAsyncioTestCase):
         await tasks.update_server_stats_periodically()
         self.message.edit.assert_awaited_once()
         self.assertIn("SERVER STATUS", self.message.edit.await_args.kwargs["embed"].title)
-
-    async def test_closed_owner_dms_do_not_kill_temperature_monitoring(self):
-        owner = AsyncMock()
-        self.bot.fetch_user = AsyncMock(return_value=owner)
-        owner.send.side_effect = [discord.Forbidden(MagicMock(status=403), "DMs closed"), None]
-        with patch.object(tasks, "OWNER_DISCORD_ID", 123), \
-             patch.object(tasks, "check_cpu_temp", return_value=SimpleNamespace(temperature=82)):
-            await tasks.thermal_throttle_check()
-            await tasks.thermal_throttle_alert()
-        self.assertIn("Daily CPU Temperature", owner.send.await_args_list[0].args[0])
-        self.assertIn("URGENT", owner.send.await_args_list[1].args[0])
 
     async def test_steam_poll_skips_failed_or_unlinked_users_without_clearing_session(self):
         self.db.get_all_users.return_value = [

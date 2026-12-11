@@ -4,15 +4,14 @@ Periodic tasks for the WayPoint Discord bot using discord.ext.tasks.
 import asyncio
 import discord
 from discord.ext import tasks
-from datetime import datetime, time
-from config import OWNER_DISCORD_ID, TIMEZONE_ET
+from datetime import datetime
+from config import TIMEZONE_ET
 import progress
 from embeds import (
     create_server_status_embed,
     create_session_summary_embed,
 )
 from utils import (
-    check_cpu_temp,
     format_duration_short,
     format_rp_per_hour,
     parse_timestamp,
@@ -23,61 +22,6 @@ from utils import (
 bot = None
 db = None
 api = None
-
-
-async def _notify_owner(text):
-    try:
-        user = await bot.fetch_user(OWNER_DISCORD_ID)
-        await user.send(text)
-    except discord.HTTPException as e:
-        print(f"❌ Could not deliver CPU temperature notification: {e}")
-
-
-@tasks.loop(time=time(hour=9, minute=0, tzinfo=TIMEZONE_ET))
-async def thermal_throttle_check():
-    """Send daily Raspberry Pi CPU temperature check to the bot owner."""
-    if not OWNER_DISCORD_ID:
-        return
-    cpu_temp = check_cpu_temp()
-    if cpu_temp is not None:
-        await _notify_owner(f"🤖 Daily CPU Temperature: {cpu_temp.temperature:.1f}°C")
-
-
-@thermal_throttle_check.before_loop
-async def before_thermal_throttle_check():
-    await bot.wait_until_ready()
-
-
-@thermal_throttle_check.error
-async def thermal_throttle_check_error_handler(error):
-    """Handle errors in the thermal throttle check task."""
-    print(f"❌ Thermal throttle check task error: {error}")
-
-
-@tasks.loop(minutes=10)
-async def thermal_throttle_alert():
-    """Alert the bot owner if Raspberry Pi CPU temperature is elevated."""
-    if not OWNER_DISCORD_ID:
-        return
-    cpu_temp = check_cpu_temp()
-    if cpu_temp is not None:
-        if cpu_temp.temperature >= 80:
-            await _notify_owner(f"🚩 URGENT Warning: CPU temperature is at {cpu_temp.temperature:.1f}°C.")
-        elif cpu_temp.temperature > 70:
-            await _notify_owner(f"⚠️ Critical Warning: CPU temperature is at {cpu_temp.temperature:.1f}°C.")
-        elif cpu_temp.temperature >= 65:
-            await _notify_owner(f"🚩 Pi is running hotter than usual. CPU temperature is at {cpu_temp.temperature:.1f}°C.")
-
-
-@thermal_throttle_alert.before_loop
-async def before_thermal_throttle_alert():
-    await bot.wait_until_ready()
-
-
-@thermal_throttle_alert.error
-async def thermal_throttle_alert_error_handler(error):
-    """Handle errors in the thermal throttle alert task."""
-    print(f"❌ Thermal throttle alert task error: {error}")
 
 
 @tasks.loop(minutes=1)
@@ -375,7 +319,6 @@ CORE_LOOPS = (
     map_reminder_monitor,
     season_monitor,
 )
-OWNER_LOOPS = (thermal_throttle_alert, thermal_throttle_check)
 
 
 def setup_tasks(bot_instance, db_instance, api_instance):
@@ -385,7 +328,7 @@ def setup_tasks(bot_instance, db_instance, api_instance):
     db = db_instance
     api = api_instance
 
-    for loop in CORE_LOOPS + (OWNER_LOOPS if OWNER_DISCORD_ID else ()):
+    for loop in CORE_LOOPS:
         if not loop.is_running():
             loop.start()
             print(f"✅ Started {loop.coro.__name__}")
@@ -394,7 +337,7 @@ def setup_tasks(bot_instance, db_instance, api_instance):
 async def stop_tasks():
     """Wait for active jobs to exit before their API and Discord clients close."""
     pending = []
-    for loop in CORE_LOOPS + OWNER_LOOPS:
+    for loop in CORE_LOOPS:
         task = loop.get_task()
         if task is not None and not task.done():
             loop.cancel()

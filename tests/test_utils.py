@@ -1,11 +1,22 @@
 import unittest
 from datetime import datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import config
 import utils
 
 
 class TestUtils(unittest.TestCase):
+    def test_read_cpu_temp_millidegrees_unavailable_or_invalid(self):
+        with TemporaryDirectory() as tmp:
+            sensor = Path(tmp) / "temp"
+            self.assertIsNone(utils.read_cpu_temp_c(sensor))
+            sensor.write_text("54321\n")
+            self.assertEqual(utils.read_cpu_temp_c(sensor), 54.321)
+            sensor.write_text("54.321")
+            self.assertIsNone(utils.read_cpu_temp_c(sensor))
+
     def test_format_time_difference_under_one_day(self):
         t0 = datetime(2026, 1, 1, 10, 0, 0, tzinfo=config.TIMEZONE_ET)
         t1 = t0 + timedelta(hours=3, minutes=4, seconds=5)

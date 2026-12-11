@@ -144,6 +144,17 @@ Check active manual or Steam tracking, or cancel it without recording a complete
 
 ### Admin Commands
 
+#### `/pi-temp` and `/pi-monitor enabled:<bool>`
+Both commands require the `Admin` role and reply privately. `/pi-temp` shows the host's current CPU temperature and whether background alerts are on. It still works with alerts off; if the host has no readable Linux thermal sensor, it reports that instead.
+
+`/pi-monitor` turns both alerts and the daily report on or off for the **whole bot**, not just the current server. It defaults to on and is saved in this installation's SQLite database. **If several bots run on one Pi, use `/pi-monitor enabled:False` on all but one** to avoid duplicate DMs.
+
+When enabled, WayPoint reads the sensor every five minutes and DMs the configured `OWNER_DISCORD_ID`. If unset, it uses Discord's server owner IDs, skipping missing owners and duplicates.
+
+- **60°C:** soft-throttle notice (Pi 3B+); **70°C:** warning; **80°C:** critical alert.
+- Higher levels alert immediately. Other threshold alerts wait at least 30 minutes. After a critical alert, a reading below **75°C** sends a cooling-down notice and restarts the cooldown. Below **55°C**, the alert level resets.
+- The first readable check at or after **08:30 in the Pi's local time** sends the daily health report. Toggling off and back on does not repeat that day's report. Alert history and the last report date are in memory, so they reset when the bot restarts.
+
 #### `/apex_status`
 Sets up automatic server status updates in a channel.
 - **Permissions**: Requires "Admin" role
@@ -168,6 +179,8 @@ To restore after a failure, stop WayPoint first, keep a copy of the damaged data
 - **`/progress [player]`**: privately graphs observed session-boundary RP for the current ranked split, with its end date. Split dates are detected automatically (see `/season`); when they are unavailable it uses the last 90 days. A single observation is shown as a summary instead of a misleading line. Gaps are not interpolated, and overlapping session gains are not added together. Buttons switch the chart between the split (or last 90 days), 30 days, and 7 days.
 - **Live summary**: `/stats`, or **📌 Post live summary here** on your own `/progress`, posts your public player summary (rank badge, RP, split progress, and chart) in the current channel. The bot edits that message instead of posting new ones. Each player has one live summary, and posting again moves it. Its **🗑️ Remove** button works only for that player. Turning off **Share history** hides the RP history and chart, and running `/unregister` deletes the summary. Live summaries can't be posted in threads. The bot needs Send Messages, Embed Links, and Attach Files in that channel. If it loses access or those permissions, it removes or stops tracking that summary; run `/stats` again to post a new one.
 - **`/recap`**: privately summarizes your observed RP change and recorded sessions from the last seven days. **Graph this week** turns the recap into a 7-day chart.
+- **`/goal set`**, **`/goal status`**, **`/goal clear`**: set one personal rank goal at a time and see the live RP remaining, required RP/day, and your observed RP/day since setting it. The deadline defaults to the current split end when available; otherwise provide a `YYYY-MM-DD` deadline. Goals are stored locally and removed when you unregister.
+- **`/export_history`**: privately downloads your own completed tracked RP sessions as a chronological CSV. It includes start/end timestamps, starting/ending RP, RP change, and tracking source; it does not export other players' history.
 - **`/session status`** and **`/session cancel`**: check manual/Steam tracking or cancel active timers without recording a completed session. Cancelling an active Steam session pauses tracking until Apex closes. The status panel has **Start / Stop**, **Discard** (asks for confirmation), and **Refresh** buttons.
 - **`/preferences`**: privately shows one toggle button per setting; tap a button to turn it on or off. The command options still work for setting values directly. It lets you view or update public session-feed posts, completed-session DMs, leaderboard visibility, history sharing, and map reminders. Existing behavior is preserved by default. Opting out of leaderboard visibility also excludes you from the public leaderboard.
 - **`/mapreminder set map_name`**, **`/mapreminder status`**, **`/mapreminder cancel`**: save one reminder for a currently listed ranked map in the channel where it was set. It is delivered once, with a mention limited to the requesting player, when that map becomes active. Reminders are stored locally and retried if the channel is temporarily inaccessible. In a server, `/maps` also shows a **🔔 Remind me** button for the next ranked map, and reminder panels include a **Cancel reminder** button.

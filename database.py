@@ -41,6 +41,12 @@ class Database:
                     sessions_channel_id INTEGER
                 )
             ''')
+            await db.execute('''
+                CREATE TABLE IF NOT EXISTS bot_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+            ''')
 
             await db.execute('''
                 CREATE TABLE IF NOT EXISTS users (
@@ -117,6 +123,16 @@ class Database:
                     ranked_map TEXT
                 )
             ''')
+            await db.execute('''
+                CREATE TABLE IF NOT EXISTS rank_goals (
+                    discord_id INTEGER PRIMARY KEY,
+                    rank TEXT NOT NULL,
+                    target_rp INTEGER NOT NULL,
+                    start_rp INTEGER NOT NULL,
+                    deadline TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+            ''')
             await db.commit()
 
             # Migrations for existing databases
@@ -170,6 +186,20 @@ class Database:
 
             await db.commit()
             print("✅ Database initialized and ready!")
+
+    async def is_pi_monitor_enabled(self) -> bool:
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("SELECT value FROM bot_settings WHERE key = 'pi_monitor_enabled'") as cursor:
+                row = await cursor.fetchone()
+        return row is None or row[0] == "1"
+
+    async def set_pi_monitor_enabled(self, enabled: bool) -> None:
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "INSERT INTO bot_settings (key, value) VALUES ('pi_monitor_enabled', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value", ("1" if enabled else "0",),
+            )
+            await db.commit()
 
     async def set_steam_paused(self, discord_id, paused):
         async with aiosqlite.connect(self.db_path) as db:
@@ -465,6 +495,7 @@ class Database:
             cursor = await db.execute("DELETE FROM users WHERE discord_id = ?", (discord_id,))
             await db.execute("DELETE FROM player_preferences WHERE discord_id = ?", (discord_id,))
             await db.execute("DELETE FROM map_reminders WHERE discord_id = ?", (discord_id,))
+            await db.execute("DELETE FROM rank_goals WHERE discord_id = ?", (discord_id,))
             await db.commit()
             return cursor.rowcount > 0
 
@@ -556,6 +587,17 @@ class Database:
             ''', (discord_id, limit)) as cursor:
                 return await cursor.fetchall()
 
+    async def get_all_user_sessions(self, discord_id):
+        """Return all completed sessions for a user in chronological order."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute('''
+                SELECT start_rp, end_rp, rp_change, started_at, ended_at, source
+                FROM sessions
+                WHERE discord_id = ?
+                ORDER BY ended_at ASC, id ASC
+            ''', (discord_id,)) as cursor:
+                return await cursor.fetchall()
+
     async def get_user_session_totals(self, discord_id):
         """Return (session_count, total_rp_change, best_rp_change, worst_rp_change) for a user."""
         async with aiosqlite.connect(self.db_path) as db:
@@ -565,6 +607,34 @@ class Database:
                 WHERE discord_id = ?
             ''', (discord_id,)) as cursor:
                 return await cursor.fetchone()
+
+    async def save_rank_goal(self, discord_id, rank, target_rp, start_rp, deadline, created_at):
+        """Create or replace a player's rank goal."""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "INSERT INTO rank_goals (discord_id, rank, target_rp, start_rp, deadline, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(discord_id) DO UPDATE SET "
+                "rank=excluded.rank, target_rp=excluded.target_rp, start_rp=excluded.start_rp, "
+                "deadline=excluded.deadline, created_at=excluded.created_at",
+                (discord_id, rank, target_rp, start_rp, deadline, created_at),
+            )
+            await db.commit()
+
+    async def get_rank_goal(self, discord_id):
+        """Return (rank, target_rp, start_rp, deadline, created_at) or None."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "SELECT rank, target_rp, start_rp, deadline, created_at FROM rank_goals WHERE discord_id = ?",
+                (discord_id,),
+            ) as cursor:
+                return await cursor.fetchone()
+
+    async def delete_rank_goal(self, discord_id):
+        """Delete a player's rank goal, returning whether one existed."""
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute("DELETE FROM rank_goals WHERE discord_id = ?", (discord_id,))
+            await db.commit()
+            return cursor.rowcount > 0
 
     async def get_server(self, discord_server_id):
         """Get server configuration by Discord server ID."""

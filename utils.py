@@ -2,16 +2,15 @@
 Utility helper functions for the WayPoint Discord bot.
 """
 from datetime import datetime
+from pathlib import Path
 
 
-def check_cpu_temp():
-    """Return a gpiozero CPUTemperature instance on Raspberry Pi, or None elsewhere."""
+def read_cpu_temp_c(path="/sys/class/thermal/thermal_zone0/temp") -> float | None:
+    """Read the Linux thermal zone, which reports integer millidegrees Celsius."""
     try:
-        from gpiozero import CPUTemperature
-        cpu_temp = CPUTemperature()
-    except Exception:
-        cpu_temp = None
-    return cpu_temp
+        return int(Path(path).read_text(encoding="ascii").strip()) / 1000.0
+    except (OSError, ValueError):
+        return None
 
 
 def parse_timestamp(value, tz=None):

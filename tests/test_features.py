@@ -246,6 +246,66 @@ class TestFeatureCommands(unittest.IsolatedAsyncioTestCase):
         self.assertIn("+150 RP", reply_text(self.i.response.send_message))
         self.assertIsInstance(result["view"], user_commands.RecapView)
 
+    async def test_rank_goal_set_status_clear_and_date_validation(self):
+        deadline = (datetime.now(config.TIMEZONE_ET).date() + timedelta(days=10)).isoformat()
+        await user_commands.set_rank_goal.callback(
+            self.i, user_commands.app_commands.Choice(name="Diamond", value="Diamond"), deadline
+        )
+        self.assertIn("Rank goal set", self.i.response.send_message.await_args.args[0])
+        goal = await self.db.get_rank_goal(1)
+        self.assertEqual(goal[:3], ("Diamond", 12000, 9150))
+
+        await user_commands.rank_goal_status.callback(self.i)
+        embed = self.i.response.send_message.await_args.kwargs["embed"]
+        self.assertIn("Needed pace", [field.name for field in embed.fields])
+        self.assertIn("RP/day", next(field.value for field in embed.fields if field.name == "Needed pace"))
+
+        await user_commands.clear_rank_goal.callback(self.i)
+        self.assertIsNone(await self.db.get_rank_goal(1))
+
+        await user_commands.set_rank_goal.callback(
+            self.i, user_commands.app_commands.Choice(name="Diamond", value="Diamond"), "not-a-date"
+        )
+        self.assertIn("YYYY-MM-DD", self.i.response.send_message.await_args.args[0])
+        self.assertIsNone(await self.db.get_rank_goal(1))
+
+    async def test_rank_goal_uses_split_end_or_requires_deadline(self):
+        now = datetime.now(config.TIMEZONE_ET)
+        self.api.current_season = Season(31, "Cipher", now - timedelta(days=10), now + timedelta(days=5),
+                                         now + timedelta(days=20))
+        await user_commands.set_rank_goal.callback(
+            self.i, user_commands.app_commands.Choice(name="Diamond", value="Diamond")
+        )
+        goal = await self.db.get_rank_goal(1)
+        self.assertTrue(goal[3].startswith((now + timedelta(days=5)).astimezone(config.TIMEZONE_ET).date().isoformat()))
+
+        self.api.current_season = None
+        await user_commands.clear_rank_goal.callback(self.i)
+        await user_commands.set_rank_goal.callback(
+            self.i, user_commands.app_commands.Choice(name="Diamond", value="Diamond")
+        )
+        self.assertIn("Season end is unavailable", self.i.response.send_message.await_args.args[0])
+        self.assertIsNone(await self.db.get_rank_goal(1))
+
+    async def test_private_history_export_only_contains_callers_sessions(self):
+        await self.register_session()
+        await self.db.record_session(
+            99, 2, 4000, 4100, datetime.now(config.TIMEZONE_ET) - timedelta(hours=2),
+            datetime.now(config.TIMEZONE_ET) - timedelta(hours=1), "manual"
+        )
+        await user_commands.export_history.callback(self.i)
+        result = self.i.response.send_message.await_args.kwargs
+        self.assertTrue(result["ephemeral"])
+        self.assertEqual(result["file"].filename, "waypoint-rp-history.csv")
+        contents = result["file"].fp.getvalue().decode("utf-8-sig")
+        self.assertIn("started_at,ended_at,start_rp,end_rp,rp_change,source", contents)
+        self.assertIn(",9000,9150,150,manual", contents)
+        self.assertNotIn("4000", contents)
+
+        self.i.user.id = 99
+        await user_commands.export_history.callback(self.i)
+        self.assertIn("Register first", self.i.response.send_message.await_args.args[0])
+
     async def test_preferences_show_update_and_registration_requirement(self):
         await user_commands.preferences.callback(self.i)
         self.assertIn("Public session posts — ✅ On", reply_text(self.i.response.send_message))

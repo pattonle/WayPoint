@@ -11,16 +11,14 @@ import tasks
 
 class TestLifecycle(unittest.IsolatedAsyncioTestCase):
     async def test_close_cancels_started_jobs_before_closing_http_session(self):
-        loops = (tasks.update_stats_periodically, tasks.update_server_stats_periodically,
-                 tasks.apex_play_monitor, tasks.map_reminder_monitor, tasks.season_monitor,
-                 tasks.thermal_throttle_alert, tasks.thermal_throttle_check)
+        loops = tasks.CORE_LOOPS
         bot = main.WayPointBot(command_prefix="!", intents=main.intents)
         ready = asyncio.Event()
         api = AsyncMock()
         async def verify_jobs_finished():
             self.assertTrue(all(loop.get_task().done() for loop in loops))
         api.close.side_effect = verify_jobs_finished
-        with patch.object(tasks, "OWNER_DISCORD_ID", 123), patch.object(main, "api", api), \
+        with patch.object(main, "api", api), \
              patch.object(bot, "wait_until_ready", ready.wait), \
              patch.multiple(tasks, bot=None, db=None, api=None):
             try:

@@ -2,12 +2,14 @@
 User-facing commands for the WayPoint Discord bot.
 """
 import asyncio
+import csv
 import discord
 from discord import app_commands
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from functools import partial
-from io import BytesIO
-from config import TIMEZONE_ET
+from io import BytesIO, StringIO
+from math import ceil
+from config import RANK_THRESHOLDS, TIMEZONE_ET
 from analytics import observed_rp_points, summarize_observed_points
 from commands.ui import OwnedView
 from progress import (
@@ -15,6 +17,7 @@ from progress import (
     ProgressPanelView,
     build_player_summary,
     build_progress,
+    current_season_window,
     post_progress_panel,
     refresh_progress_panel,
     remove_progress_panel,
@@ -47,6 +50,11 @@ api = None
 
 session_group = app_commands.Group(name="session", description="Check or cancel RP tracking sessions")
 map_reminder_group = app_commands.Group(name="mapreminder", description="Manage one-time ranked map reminders")
+goal_group = app_commands.Group(name="goal", description="Set and check your personal ranked goal")
+GOAL_RANK_CHOICES = [
+    app_commands.Choice(name=rank, value=rank)
+    for _, rank in reversed(RANK_THRESHOLDS)
+] + [app_commands.Choice(name="Predator", value="Predator")]
 LIVE_PANEL_DELETE_RETRY_NOTE = ("⚠️ I couldn't delete your live summary message yet. "
                                 "I'll keep retrying every minute, or use its 🗑️ Remove button.")
 LIVE_PANEL_HIDE_RETRY_NOTE = ("⚠️ I couldn't hide the RP history on your live summary yet. "
@@ -74,8 +82,10 @@ async def setup(bot_instance, db_instance, api_instance):
     bot.tree.add_command(preferences)
     bot.tree.add_command(progress)
     bot.tree.add_command(recap)
+    bot.tree.add_command(export_history)
     bot.tree.add_command(session_group)
     bot.tree.add_command(map_reminder_group)
+    bot.tree.add_command(goal_group)
     # Session and live summary buttons must keep working on messages sent before a restart.
     bot.add_view(SessionControlsView())
     bot.add_view(ProgressPanelView(bot, db))
@@ -377,6 +387,30 @@ async def history(interaction: discord.Interaction, player: discord.Member = Non
     view = QuickActionsView(interaction.user.id, actions=("progress",), target=target)
     await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
     view.interaction = interaction
+
+
+@app_commands.command(name="export_history", description="Download your RP session history as a private CSV")
+async def export_history(interaction: discord.Interaction):
+    """Send only the caller's completed RP sessions as a private CSV attachment."""
+    if await db.get_user(interaction.user.id) is None:
+        await interaction.response.send_message("❌ Register first to export your RP history.", ephemeral=True)
+        return
+    sessions = await db.get_all_user_sessions(interaction.user.id)
+    if not sessions:
+        await interaction.response.send_message("No recorded RP sessions to export yet.", ephemeral=True)
+        return
+
+    output = StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(("started_at", "ended_at", "start_rp", "end_rp", "rp_change", "source"))
+    writer.writerows((started_at, ended_at, start_rp, end_rp, rp_change, source)
+                     for start_rp, end_rp, rp_change, started_at, ended_at, source in sessions)
+    file = discord.File(BytesIO(output.getvalue().encode("utf-8-sig")), filename="waypoint-rp-history.csv")
+    await interaction.response.send_message(
+        "Your recorded RP session history is attached. This file is visible only to you.",
+        file=file,
+        ephemeral=True,
+    )
 
 
 @app_commands.command(name="track", description="Toggle tracking your Apex RP (start/stop)")
@@ -748,6 +782,149 @@ async def send_progress(interaction: discord.Interaction, target, period="season
         reply["file"] = chart
     await interaction.response.send_message(**reply)
     view.interaction = interaction
+
+
+def _goal_deadline(raw_deadline, window, now):
+    if raw_deadline:
+        try:
+            target_date = date.fromisoformat(raw_deadline)
+        except ValueError:
+            raise ValueError("Enter the deadline as YYYY-MM-DD.") from None
+        deadline = datetime.combine(target_date, time(23, 59, 59), TIMEZONE_ET)
+        if deadline < now:
+            raise ValueError("The deadline must be today or a future date.")
+        return deadline
+
+    if window is None or window.end is None or window.end <= now:
+        raise ValueError("Season end is unavailable. Provide a deadline as YYYY-MM-DD.")
+    return window.end.astimezone(TIMEZONE_ET)
+
+
+@goal_group.command(name="set", description="Set a rank goal and see the RP/day pace needed to reach it")
+@app_commands.choices(rank=GOAL_RANK_CHOICES)
+@app_commands.describe(deadline="Optional YYYY-MM-DD deadline; defaults to the current split end")
+async def set_rank_goal(
+    interaction: discord.Interaction,
+    rank: app_commands.Choice[str],
+    deadline: str = None,
+):
+    user = await db.get_user(interaction.user.id)
+    if user is None:
+        await interaction.response.send_message("❌ Register first to set a rank goal.", ephemeral=True)
+        return
+
+    rank_name = rank.value
+    if rank_name == "Predator":
+        target_rp = int(api.get_predcap_value(user[3]) or 0)
+        if target_rp <= 0:
+            await interaction.response.send_message(
+                "❌ Predator RP threshold is unavailable for your platform right now. Try again later.",
+                ephemeral=True,
+            )
+            return
+    else:
+        target_rp = next(threshold for threshold, name in RANK_THRESHOLDS if name == rank_name)
+
+    try:
+        player_data = await api.fetch_player_stats(user[2], user[3])
+        rank_data = player_data["global"]["rank"]
+        current_rp = int(rank_data["rankScore"])
+    except (KeyError, TypeError, ValueError):
+        await interaction.response.send_message(
+            "❌ I couldn't get your current RP from the Apex API. Try again later.",
+            ephemeral=True,
+        )
+        return
+
+    if current_rp >= target_rp:
+        await interaction.response.send_message(
+            f"You're already at or above the {rank_name} goal ({target_rp:,} RP).",
+            ephemeral=True,
+        )
+        return
+
+    now = datetime.now(TIMEZONE_ET)
+    guild_id = interaction.guild.id if interaction.guild else None
+    window = await current_season_window(db, api, guild_id, now)
+    try:
+        goal_deadline = _goal_deadline(deadline, window, now)
+    except ValueError as error:
+        await interaction.response.send_message(f"❌ {error}", ephemeral=True)
+        return
+
+    await db.save_rank_goal(
+        interaction.user.id, rank_name, target_rp, current_rp, goal_deadline.isoformat(), now.isoformat()
+    )
+    await interaction.response.send_message(
+        f"🎯 Rank goal set: **{rank_name}** at **{target_rp:,} RP** by "
+        f"{goal_deadline.strftime('%b %d, %Y')}.\nUse `/goal status` to check your live pace.",
+        ephemeral=True,
+    )
+
+
+@goal_group.command(name="status", description="Check your rank goal and the RP/day pace needed")
+async def rank_goal_status(interaction: discord.Interaction):
+    user = await db.get_user(interaction.user.id)
+    if user is None:
+        await interaction.response.send_message("❌ Register first to check a rank goal.", ephemeral=True)
+        return
+    goal = await db.get_rank_goal(interaction.user.id)
+    if goal is None:
+        await interaction.response.send_message("You don't have a rank goal yet. Use `/goal set`.", ephemeral=True)
+        return
+
+    try:
+        player_data = await api.fetch_player_stats(user[2], user[3])
+        rank_data = player_data["global"]["rank"]
+        current_rp = int(rank_data["rankScore"])
+    except (KeyError, TypeError, ValueError):
+        await interaction.response.send_message(
+            "❌ I couldn't get your current RP from the Apex API. Try again later.",
+            ephemeral=True,
+        )
+        return
+
+    goal_rank, target_rp, start_rp, deadline_value, created_at_value = goal
+    try:
+        deadline = parse_timestamp(deadline_value, TIMEZONE_ET)
+        created_at = parse_timestamp(created_at_value, TIMEZONE_ET)
+    except ValueError:
+        deadline = created_at = None
+    if deadline is None or created_at is None:
+        await interaction.response.send_message(
+            "❌ Your saved goal has invalid dates. Set it again with `/goal set`.",
+            ephemeral=True,
+        )
+        return
+
+    now = datetime.now(TIMEZONE_ET)
+    remaining_rp = max(0, target_rp - current_rp)
+    embed = discord.Embed(title=f"🎯 Rank goal — {goal_rank}", colour=discord.Colour.gold())
+    embed.add_field(name="Current RP", value=f"{current_rp:,} / {target_rp:,}", inline=True)
+    embed.add_field(name="Remaining", value=f"{remaining_rp:,} RP", inline=True)
+    embed.add_field(name="Deadline", value=discord.utils.format_dt(deadline, "D"), inline=True)
+
+    if remaining_rp == 0:
+        embed.description = "✅ Goal reached!"
+    elif now >= deadline:
+        embed.description = f"⏰ Deadline passed; **{remaining_rp:,} RP** remained."
+    else:
+        days_left = (deadline - now).total_seconds() / 86400
+        embed.add_field(name="Needed pace", value=f"≈{ceil(remaining_rp / days_left):,} RP/day", inline=True)
+        elapsed_days = (now - created_at).total_seconds() / 86400
+        if elapsed_days > 0:
+            current_pace = (current_rp - start_rp) / elapsed_days
+            embed.add_field(name="Pace since goal set", value=f"{current_pace:+,.0f} RP/day", inline=True)
+        else:
+            embed.add_field(name="Pace since goal set", value="Not enough time elapsed", inline=True)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@goal_group.command(name="clear", description="Remove your current rank goal")
+async def clear_rank_goal(interaction: discord.Interaction):
+    deleted = await db.delete_rank_goal(interaction.user.id)
+    message = "✅ Rank goal cleared." if deleted else "You don't have a rank goal to clear."
+    await interaction.response.send_message(message, ephemeral=True)
 
 
 @app_commands.command(name="progress", description="Graph your observed RP progress this season")

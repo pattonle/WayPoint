@@ -7,6 +7,7 @@ from discord import app_commands
 from datetime import datetime
 from datetime import date
 from config import ADMIN_ROLE, STEAM_API_KEY, TIMEZONE_ET
+from commands.pi_monitor import PiMonitor
 from commands.ui import OwnedView
 from embeds import create_server_status_embed
 import progress
@@ -32,6 +33,7 @@ async def setup(bot_instance, db_instance, api_instance):
     bot.tree.add_command(doctor)
     bot.tree.add_command(backup_database)
     bot.tree.add_command(backup_check)
+    await bot.add_cog(PiMonitor(bot, db))
 
     print("✅ Admin commands registered")
 
